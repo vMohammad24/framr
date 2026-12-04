@@ -68,7 +68,7 @@ pub fn capture(
 			#[cfg(feature = "annotations")]
 			Some(DefaultCaptureMethod::Area) => {
 				let selection_cfg = cfg.map(|c| c.selection).unwrap_or_default();
-				let ui = selection::SelectionUI::new(selection_cfg)?;
+				let ui = selection::SelectionUI::new(selection_cfg, cli.cursor)?;
 				let (r, img, windows) = ui
 					.run(true)?
 					.ok_or_else(|| anyhow::anyhow!("Selection cancelled"))?;

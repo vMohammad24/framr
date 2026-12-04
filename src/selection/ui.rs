@@ -57,13 +57,13 @@ fn bgra_image_to_cairo_surface(img: BgraImage) -> Result<cairo::ImageSurface> {
 }
 
 impl SelectionUI {
-	pub fn new(config: SelectionConfig) -> Result<Self> {
+	pub fn new(config: SelectionConfig, include_cursor: bool) -> Result<Self> {
 		let windows_handle = std::thread::spawn(get_windows);
 		let toolbar_cfg = config;
 		let toolbar_handle = std::thread::spawn(move || prerender_toolbar_icons(&toolbar_cfg));
 
 		let conn = FramrConnection::new()?;
-		let outputs = conn.screenshot_each_output_bgra(true)?;
+		let outputs = conn.screenshot_each_output_bgra(include_cursor)?;
 
 		let mut last_surface_width = 1920.0;
 		let mut initial_offset = (0.0, 0.0);

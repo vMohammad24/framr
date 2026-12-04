@@ -88,7 +88,7 @@ pub fn record(
 		let handle = {
 			let mut selection_cfg = cfg.map(|c| c.selection).unwrap_or_default();
 			selection_cfg.show_toolbar = false;
-			let ui = selection::SelectionUI::new(selection_cfg)?;
+			let ui = selection::SelectionUI::new(selection_cfg, cli.cursor)?;
 			let (region, _, _) = ui
 				.run(false)?
 				.ok_or_else(|| anyhow::anyhow!("Selection cancelled"))?;
