@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
 use image::{ImageBuffer, Rgba, RgbaImage};
 use wayland_client::globals::registry_queue_init;
@@ -169,12 +171,14 @@ impl CaptureBackend for WlrBackend {
 		recording_config: RecordingConfig,
 	) -> Result<RecordingHandle> {
 		let recording_config = select_recording_device(recording_config)?;
+		let frame_interval = Duration::from_secs(1)
+			.checked_div(recording_config.fps)
+			.ok_or_else(|| anyhow::anyhow!("recording FPS must be greater than zero"))?;
 		let (stop_sender, stop_receiver) = crossbeam_channel::bounded(1);
-		let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-		let stop_for_signal = stop.clone();
+		let (capture_wake, capture_stop) = crossbeam_channel::bounded(0);
 		std::thread::spawn(move || {
 			let _ = stop_receiver.recv();
-			stop_for_signal.store(true, std::sync::atomic::Ordering::Release);
+			drop(capture_wake);
 		});
 		let (frame_sender, frame_receiver) = crossbeam_channel::bounded::<FrameMessage>(3);
 		let (return_sender, return_receiver) = crossbeam_channel::bounded::<usize>(3);
@@ -200,11 +204,12 @@ impl CaptureBackend for WlrBackend {
 				&output_info,
 				region,
 				include_cursor,
-				stop,
+				capture_stop,
 				frame_sender,
 				return_receiver,
 				dmabuf_device,
 				enable_dmabuf,
+				frame_interval,
 			);
 			if let Err(error) = &result {
 				let _ = error_sender.send(FrameMessage::Error(format!("{error:#}")));
@@ -278,12 +283,17 @@ impl CaptureBackend for WlrBackend {
 		let num_outputs = intersecting.len();
 		let dmabuf_device = recording_config.vaapi_device.clone();
 		let enable_dmabuf = false;
+		let frame_interval = Duration::from_secs(1)
+			.checked_div(recording_config.fps)
+			.ok_or_else(|| anyhow::anyhow!("recording FPS must be greater than zero"))?;
 		let (stop_sender, stop_receiver) = crossbeam_channel::bounded(1);
+		let (capture_wake, capture_stop) = crossbeam_channel::bounded(0);
 		let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 		let stop_for_signal = stop.clone();
 		std::thread::spawn(move || {
 			let _ = stop_receiver.recv();
 			stop_for_signal.store(true, std::sync::atomic::Ordering::Release);
+			drop(capture_wake);
 		});
 		let frame_senders: Vec<_> = (0..num_outputs)
 			.map(|_| crossbeam_channel::bounded::<FrameMessage>(3))
@@ -296,7 +306,7 @@ impl CaptureBackend for WlrBackend {
 		for (output_idx, &(output, _, capture_region)) in intersecting.iter().enumerate() {
 			let conn = conn.clone();
 			let wl_outputs = wl_outputs.clone();
-			let stop = stop.clone();
+			let capture_stop = capture_stop.clone();
 			let frame_sender = frame_senders[output_idx].0.clone();
 			let return_receiver = return_receivers[output_idx].clone();
 			let wl_output = wl_outputs[output.id].clone();
@@ -311,11 +321,12 @@ impl CaptureBackend for WlrBackend {
 					&output_info,
 					capture_region,
 					include_cursor,
-					stop,
+					capture_stop,
 					frame_sender,
 					return_receiver,
 					dmabuf_device,
 					enable_dmabuf,
+					frame_interval,
 				);
 				if let Err(error) = &result {
 					let _ = error_sender.send(FrameMessage::Error(format!("{error:#}")));
@@ -470,11 +481,12 @@ impl WlrBackend {
 		output_info: &OutputInfo,
 		region: Option<LogicalRegion>,
 		include_cursor: bool,
-		stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+		capture_stop: crossbeam_channel::Receiver<()>,
 		frame_sender: crossbeam_channel::Sender<FrameMessage>,
 		return_receiver: crossbeam_channel::Receiver<usize>,
 		dmabuf_device: Option<std::path::PathBuf>,
 		enable_dmabuf: bool,
+		frame_interval: Duration,
 	) -> Result<()> {
 		let (globals, mut event_queue) = registry_queue_init::<CaptureState>(conn)
 			.map_err(|e| FramrError::ConnectionFailed(format!("{e}")))?;
@@ -499,11 +511,17 @@ impl WlrBackend {
 		let mut use_dmabuf = None;
 		let mut dmabuf_modifiers = Vec::new();
 		let mut pool_format: Option<FrameFormat> = None;
+		let mut next_capture = Instant::now();
 
 		loop {
-			if stop.load(std::sync::atomic::Ordering::Acquire) {
+			let wait = next_capture.saturating_duration_since(Instant::now());
+			if !matches!(
+				capture_stop.recv_timeout(wait),
+				Err(crossbeam_channel::RecvTimeoutError::Timeout)
+			) {
 				break;
 			}
+			next_capture = (next_capture + frame_interval).max(Instant::now());
 
 			while let Ok(idx) = return_receiver.try_recv() {
 				if use_dmabuf == Some(true) {
