@@ -58,6 +58,17 @@ impl TimestampTimeline {
 		self.last_pts = Some(pts);
 		Some(pts)
 	}
+
+	fn next_timestamp(&self) -> Option<Duration> {
+		let origin = self.origin?;
+		let next_pts = self.last_pts?.checked_add(1)? as u128;
+		let nanos = (next_pts * 1_000_000_000).div_ceil(u128::from(self.fps.max(1)));
+		let elapsed = Duration::new(
+			(nanos / 1_000_000_000) as u64,
+			(nanos % 1_000_000_000) as u32,
+		);
+		Some(origin.saturating_add(elapsed))
+	}
 }
 
 enum ActiveBackend {
@@ -501,34 +512,63 @@ pub(crate) fn run_composite_encoding_pipeline(
 		select.recv(receiver);
 	}
 
+	let frame_interval =
+		Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(recording_config.fps.max(1))));
+	let mut flush_at: Option<(Instant, Duration)> = None;
+	let has_audio = recording_config.audio.is_some() || recording_config.mic.is_some();
 	let mut active = frame_receivers.len();
 	while active != 0 {
 		if let Some(writer) = &mut writer {
 			writer.write_audio()?;
 		}
-		let operation = match select.select_timeout(Duration::from_millis(20)) {
-			Ok(operation) => operation,
-			Err(_) => continue,
+		let operation = if has_audio {
+			let audio_deadline = Instant::now() + Duration::from_millis(20);
+			select
+				.select_deadline(flush_at.map_or(audio_deadline, |(at, _)| at.min(audio_deadline)))
+		} else if let Some((deadline, _)) = flush_at {
+			select.select_deadline(deadline)
+		} else {
+			Ok(select.select())
 		};
-		let index = operation.index();
-		let Ok(message) = operation.recv(&frame_receivers[index]) else {
-			select.remove(index);
-			active -= 1;
-			continue;
+		let timestamp = match operation {
+			Ok(operation) => {
+				let index = operation.index();
+				let Ok(message) = operation.recv(&frame_receivers[index]) else {
+					select.remove(index);
+					active -= 1;
+					continue;
+				};
+				let (frame, slot) = message.into_frame()?;
+				let timestamp = frame.timestamp;
+				if let Some((_, previous_slot)) = pending[index].replace((frame, slot)) {
+					let _ = return_senders[index].send(previous_slot);
+				}
+				timestamp
+			}
+			Err(_) => {
+				let Some((deadline, timestamp)) = flush_at else {
+					continue;
+				};
+				if Instant::now() < deadline {
+					continue;
+				}
+				timestamp
+			}
 		};
-		let (frame, slot) = message.into_frame()?;
-		let timestamp = frame.timestamp;
-		if let Some((_, previous_slot)) = pending[index].replace((frame, slot)) {
-			let _ = return_senders[index].send(previous_slot);
-		}
 		let pts = if writer.is_some() {
 			let Some(pts) = timeline.pts(timestamp) else {
+				if flush_at.is_none()
+					&& let Some(timestamp) = timeline.next_timestamp()
+				{
+					flush_at = Some((Instant::now() + frame_interval, timestamp));
+				}
 				continue;
 			};
 			Some(pts)
 		} else {
 			None
 		};
+		flush_at = None;
 		for (index, pending_frame) in pending.iter_mut().enumerate() {
 			if let Some((frame, slot)) = pending_frame.take() {
 				let update_result = composite_outputs[index].update(&frame);
