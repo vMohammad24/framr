@@ -210,6 +210,7 @@ impl SelectionUI {
 				cached_toolbar_icons,
 				dimmed_background: None,
 				rendered_overlay: None,
+				annotation_previews: Vec::new(),
 				damage: cairo::Region::create(),
 				effect_previews: Default::default(),
 				_layer: layer,

@@ -1,6 +1,7 @@
 use anyhow::{Result, anyhow};
 use cairo::{
 	Content, Context, FillRule, Format, ImageSurface, RecordingSurface, RectangleInt, Region,
+	RegionOverlap,
 };
 use libframr::OutputInfo;
 use pangocairo::functions::{create_layout, show_layout};
@@ -41,7 +42,7 @@ use crate::config::{Color, SelectionConfig};
 use crate::selection::effects::EffectPreviews;
 use crate::selection::{
 	graphics,
-	state::{SelectionRegion, SelectionState, Tool},
+	state::{Annotation, SelectionRegion, SelectionState, Tool},
 };
 
 fn clip_to_buffer(
@@ -213,11 +214,33 @@ pub fn prerender_toolbar_icons(config: &SelectionConfig) -> Option<(Vec<u8>, i32
 	Some((buf, icons_w, icons_h))
 }
 
+#[derive(PartialEq)]
+pub(in crate::selection) struct Overlay {
+	regions: Vec<SelectionRegion>,
+	draft: Option<SelectionRegion>,
+	selected_region: Option<usize>,
+	toolbar: Option<(Tool, Option<usize>)>,
+	fast_dimmed: bool,
+}
+
+pub(in crate::selection) struct AnnotationPreview {
+	annotation: Annotation,
+	selected: bool,
+	ink: RecordingSurface,
+	bounds: Option<RectangleInt>,
+}
+
+fn recording_bounds(surface: &RecordingSurface, buffer: RectangleInt) -> Option<RectangleInt> {
+	let (x, y, w, h) = surface.ink_extents();
+	clip_to_buffer(x.floor(), y.floor(), (x + w).ceil(), (y + h).ceil(), buffer)
+}
+
 pub struct SurfaceData {
 	pub output: OutputInfo,
 	pub cached_toolbar_icons: Option<ImageSurface>,
 	pub dimmed_background: Option<Vec<u8>>,
-	pub rendered_overlay: Option<(Region, bool)>,
+	pub(in crate::selection) rendered_overlay: Option<(Overlay, Region)>,
+	pub(in crate::selection) annotation_previews: Vec<AnnotationPreview>,
 	pub damage: Region,
 	pub(in crate::selection) effect_previews: EffectPreviews,
 	pub _layer: LayerSurface,
@@ -307,8 +330,7 @@ impl AppState {
 		let offset_x = surface_data.output.logical_position.x as f64;
 		let offset_y = surface_data.output.logical_position.y as f64;
 
-		let incremental = state.annotations.is_empty();
-		let can_use_fast_dimmed = incremental
+		let can_use_fast_dimmed = state.annotations.is_empty()
 			&& state.regions.iter().copied().chain(extra_region).all(|r| {
 				is_integral(r.start.0 - offset_x)
 					&& is_integral(r.start.1 - offset_y)
@@ -344,112 +366,125 @@ impl AppState {
 				}
 			}
 		};
-		let mut decorations = Vec::new();
-		let damage = if incremental {
-			let selection = RecordingSurface::create(Content::ColorAlpha, None)?;
-			let cr = Context::new(&selection)?;
+		let toolbar = state.config.show_toolbar.then(|| {
+			let mouse = (state.current.0 - offset_x, state.current.1 - offset_y);
+			(
+				state.active_tool,
+				Self::toolbar_hover(width as f64, mouse, &state.config),
+			)
+		});
+		let selection = RecordingSurface::create(Content::ColorAlpha, None)?;
+		let cr = Context::new(&selection)?;
+		cr.scale(scale_x, scale_y);
+		Self::draw_regions(&cr, state, extra_region, offset_x, offset_y)?;
+		let mut decorations = vec![selection];
+		if let Some((tool, hovered)) = toolbar {
+			let toolbar = RecordingSurface::create(Content::ColorAlpha, None)?;
+			let cr = Context::new(&toolbar)?;
 			cr.scale(scale_x, scale_y);
-			Self::draw_regions(&cr, state, extra_region, offset_x, offset_y)?;
-			decorations.push(selection);
-			if state.config.show_toolbar {
-				let toolbar = RecordingSurface::create(Content::ColorAlpha, None)?;
-				let cr = Context::new(&toolbar)?;
-				cr.scale(scale_x, scale_y);
-				Self::draw_toolbar(
-					&cr,
-					width as f64,
-					state.active_tool,
-					(state.current.0 - offset_x, state.current.1 - offset_y),
-					&state.config,
-					&mut surface_data.cached_toolbar_icons,
-					surface_data.scale,
-				);
-				decorations.push(toolbar);
-			}
+			Self::draw_toolbar(
+				&cr,
+				width as f64,
+				tool,
+				hovered,
+				&state.config,
+				&mut surface_data.cached_toolbar_icons,
+				surface_data.scale,
+			);
+			decorations.push(toolbar);
+		}
 
-			let mut selections = Vec::new();
-			for region in state.regions.iter().copied().chain(extra_region) {
-				let x0 = (region.start.0 - offset_x) * scale_x;
-				let y0 = (region.start.1 - offset_y) * scale_y;
-				let x1 = (region.end.0 - offset_x) * scale_x;
-				let y1 = (region.end.1 - offset_y) * scale_y;
-				let rect = if can_use_fast_dimmed {
-					clip_to_buffer(x0.round(), y0.round(), x1.round(), y1.round(), full)
-				} else {
-					clip_to_buffer(x0.floor(), y0.floor(), x1.ceil(), y1.ceil(), full)
-				};
-				if let Some(rect) = rect {
-					selections.push(rect);
-				}
-			}
-			let overlay = Region::create_rectangles(&selections);
-			for surface in &decorations {
-				let (x, y, w, h) = surface.ink_extents();
-				if w > 0.0
-					&& h > 0.0 && let Some(rect) =
-					clip_to_buffer(x.floor(), y.floor(), (x + w).ceil(), (y + h).ceil(), full)
-				{
-					overlay.union_rectangle(&rect)?;
-				}
-			}
-			let damage = if let Some((previous, was_fast_dimmed)) = &surface_data.rendered_overlay
-				&& *was_fast_dimmed == can_use_fast_dimmed
-			{
-				let damage = previous.copy();
-				damage.union(&overlay)?;
-				damage
+		let mut selections = Vec::new();
+		for region in state.regions.iter().copied().chain(extra_region) {
+			let x0 = (region.start.0 - offset_x) * scale_x;
+			let y0 = (region.start.1 - offset_y) * scale_y;
+			let x1 = (region.end.0 - offset_x) * scale_x;
+			let y1 = (region.end.1 - offset_y) * scale_y;
+			let rect = if can_use_fast_dimmed {
+				clip_to_buffer(x0.round(), y0.round(), x1.round(), y1.round(), full)
 			} else {
-				Region::create_rectangle(&full)
+				clip_to_buffer(x0.floor(), y0.floor(), x1.ceil(), y1.ceil(), full)
 			};
+			if let Some(rect) = rect {
+				selections.push(rect);
+			}
+		}
 
-			if can_use_fast_dimmed {
-				let dimmed = surface_data.dimmed_background.get_or_insert_with(|| {
-					let mut dimmed = vec![0; canvas.len()];
-					let bg = state.config.background_color;
-					if src_w == dst_w && src_h == dst_h {
-						dim_bgra_slice(&mut dimmed, src_raw, bg);
-					} else {
-						for y in 0..dst_h {
-							let sy = map_y(y);
-							copy_or_dim_span(
-								&mut dimmed[y * stride_usize..(y + 1) * stride_usize],
-								&src_raw[sy * src_stride..(sy + 1) * src_stride],
-								src_w,
-								dst_w,
-								0,
-								dst_w,
-								Some(bg),
-							);
-						}
-					}
-					dimmed
-				});
-				let visible = Region::create_rectangles(&selections);
-				let restore = damage.copy();
-				restore.subtract(&visible)?;
-				for i in 0..restore.num_rectangles() {
-					let rect = restore.rectangle(i);
-					for y in rect.y() as usize..(rect.y() + rect.height()) as usize {
-						let start = y * stride_usize + rect.x() as usize * 4;
-						let end = start + rect.width() as usize * 4;
-						canvas[start..end].copy_from_slice(&dimmed[start..end]);
+		let damage = Self::annotation_damage(surface_data, state, full)?;
+		let overlay_changed = surface_data
+			.rendered_overlay
+			.as_ref()
+			.is_none_or(|(overlay, _)| {
+				overlay.regions != state.regions
+					|| overlay.draft != extra_region
+					|| overlay.selected_region != state.selected_region
+					|| overlay.toolbar != toolbar
+					|| overlay.fast_dimmed != can_use_fast_dimmed
+			});
+		if overlay_changed {
+			let bounds = Region::create_rectangles(&selections);
+			for surface in &decorations {
+				if let Some(rect) = recording_bounds(surface, full) {
+					bounds.union_rectangle(&rect)?;
+				}
+			}
+			match &surface_data.rendered_overlay {
+				Some((old, previous)) if old.fast_dimmed == can_use_fast_dimmed => {
+					damage.union(previous)?;
+					damage.union(&bounds)?;
+				}
+				_ => damage.union_rectangle(&full)?,
+			}
+			surface_data.rendered_overlay = Some((
+				Overlay {
+					regions: state.regions.clone(),
+					draft: extra_region,
+					selected_region: state.selected_region,
+					toolbar,
+					fast_dimmed: can_use_fast_dimmed,
+				},
+				bounds,
+			));
+		}
+
+		if can_use_fast_dimmed {
+			let dimmed = surface_data.dimmed_background.get_or_insert_with(|| {
+				let mut dimmed = vec![0; canvas.len()];
+				let bg = state.config.background_color;
+				if src_w == dst_w && src_h == dst_h {
+					dim_bgra_slice(&mut dimmed, src_raw, bg);
+				} else {
+					for y in 0..dst_h {
+						let sy = map_y(y);
+						copy_or_dim_span(
+							&mut dimmed[y * stride_usize..(y + 1) * stride_usize],
+							&src_raw[sy * src_stride..(sy + 1) * src_stride],
+							src_w,
+							dst_w,
+							0,
+							dst_w,
+							Some(bg),
+						);
 					}
 				}
-				copy_source(canvas, &visible);
-			} else {
-				copy_source(canvas, &damage);
+				dimmed
+			});
+			let visible = Region::create_rectangles(&selections);
+			visible.intersect(&damage)?;
+			let restore = damage.copy();
+			restore.subtract(&visible)?;
+			for i in 0..restore.num_rectangles() {
+				let rect = restore.rectangle(i);
+				for y in rect.y() as usize..(rect.y() + rect.height()) as usize {
+					let start = y * stride_usize + rect.x() as usize * 4;
+					let end = start + rect.width() as usize * 4;
+					canvas[start..end].copy_from_slice(&dimmed[start..end]);
+				}
 			}
-			surface_data.rendered_overlay = Some((overlay, can_use_fast_dimmed));
-			damage
+			copy_source(canvas, &visible);
 		} else {
-			if src_w == dst_w && src_h == dst_h {
-				canvas.copy_from_slice(src_raw);
-			} else {
-				copy_source(canvas, &Region::create_rectangle(&full));
-			}
-			surface_data.rendered_overlay = None;
-			Region::create_rectangle(&full)
-		};
+			copy_source(canvas, &damage);
+		}
 
 		let scratch = unsafe {
 			ImageSurface::create_for_data_unsafe(
@@ -465,129 +500,42 @@ impl AppState {
 
 		{
 			let cr = Context::new(&scratch)?;
-			if incremental {
-				for i in 0..damage.num_rectangles() {
-					let rect = damage.rectangle(i);
-					cr.rectangle(
-						rect.x() as f64,
-						rect.y() as f64,
-						rect.width() as f64,
-						rect.height() as f64,
-					);
+			for i in 0..damage.num_rectangles() {
+				let rect = damage.rectangle(i);
+				cr.rectangle(
+					f64::from(rect.x()),
+					f64::from(rect.y()),
+					f64::from(rect.width()),
+					f64::from(rect.height()),
+				);
+			}
+			cr.clip();
+			for preview in &surface_data.annotation_previews {
+				let Some(bounds) = preview.bounds else {
+					continue;
+				};
+				if damage.contains_rectangle(&bounds) == RegionOverlap::Out {
+					continue;
 				}
-				cr.clip();
-				if !can_use_fast_dimmed {
-					cr.scale(scale_x, scale_y);
-					Self::dim_outside_regions(
+				let ann = &preview.annotation;
+				if matches!(ann.tool, Tool::Blur | Tool::Pixelate)
+					&& let Some(rect) = Self::effect_rect(ann, surface_data)
+				{
+					surface_data.effect_previews.paint(
 						&cr,
-						state,
-						extra_region,
-						(offset_x, offset_y),
-						(width, height),
+						source,
+						(buf_w, buf_h),
+						rect,
+						ann.tool,
+						state.config,
+						(scale_x + scale_y) * 0.5,
 					)?;
-					cr.identity_matrix();
 				}
-				for surface in &decorations {
-					cr.set_source_surface(surface, 0.0, 0.0)?;
-					cr.paint()?;
-				}
-			} else {
-				if (scale_x - 1.0).abs() > 1e-4 || (scale_y - 1.0).abs() > 1e-4 {
-					cr.scale(scale_x, scale_y);
-				}
-
-				for (idx, ann) in state.annotations.iter().enumerate() {
-					if matches!(ann.tool, Tool::Blur | Tool::Pixelate) {
-						if let Some(region) = ann.rectangular_region() {
-							let rect = (
-								(region.start.0 - offset_x) * scale_x,
-								(region.start.1 - offset_y) * scale_y,
-								region.width() * scale_x,
-								region.height() * scale_y,
-							);
-							surface_data.effect_previews.paint(
-								&cr,
-								source,
-								(buf_w, buf_h),
-								rect,
-								ann.tool,
-								state.config,
-								(scale_x + scale_y) * 0.5,
-							)?;
-						}
-					} else {
-						ann.tool
-							.behavior()
-							.render(&cr, ann, surface_data, &state.config);
-					}
-
-					if Some(idx) == state.selected_annotation {
-						cr.set_source_rgba(1.0, 1.0, 1.0, 0.5);
-						cr.set_dash(&[5.0, 5.0], 0.0);
-						cr.set_line_width(1.0);
-
-						if ann.tool == Tool::Circle && ann.points.len() >= 2 {
-							let x1 = ann.points[0].0 - offset_x;
-							let y1 = ann.points[0].1 - offset_y;
-							let x2 = ann.points[1].0 - offset_x;
-							let y2 = ann.points[1].1 - offset_y;
-							let center = ((x1 + x2) * 0.5, (y1 + y2) * 0.5);
-							let radii = ((x2 - x1).abs() * 0.5 + 2.0, (y2 - y1).abs() * 0.5 + 2.0);
-							match cr.save() {
-								Ok(()) => {
-									cr.translate(center.0, center.1);
-									cr.scale(radii.0, radii.1);
-									cr.arc(0.0, 0.0, 1.0, 0.0, 2.0 * std::f64::consts::PI);
-									match cr.restore() {
-										Ok(()) => {
-											if let Err(e) = cr.stroke() {
-												eprintln!("failed to stroke selected ellipse: {e}");
-											}
-										}
-										Err(e) => eprintln!("failed to restore cairo state: {e}"),
-									}
-								}
-								Err(e) => eprintln!("failed to save cairo state: {e}"),
-							}
-						} else if !ann.points.is_empty() {
-							let mut min_x = ann.points[0].0;
-							let mut min_y = ann.points[0].1;
-							let mut max_x = ann.points[0].0;
-							let mut max_y = ann.points[0].1;
-							for p in &ann.points[1..] {
-								min_x = min_x.min(p.0);
-								min_y = min_y.min(p.1);
-								max_x = max_x.max(p.0);
-								max_y = max_y.max(p.1);
-							}
-							cr.rectangle(
-								min_x - offset_x - 5.0,
-								min_y - offset_y - 5.0,
-								max_x - min_x + 10.0,
-								max_y - min_y + 10.0,
-							);
-							cr.stroke().ok();
-
-							if ann.tool == Tool::SmartFill
-								&& let Some(region) = ann.rectangular_region()
-							{
-								cr.set_dash(&[], 0.0);
-								for (_, handle) in region.handle_positions() {
-									let handle_x = handle.0 - offset_x;
-									let handle_y = handle.1 - offset_y;
-									cr.set_source_rgba(0.0, 0.0, 0.0, 0.8);
-									cr.rectangle(handle_x - 4.0, handle_y - 4.0, 8.0, 8.0);
-									cr.fill().ok();
-									cr.set_source_rgb(1.0, 1.0, 1.0);
-									cr.rectangle(handle_x - 2.0, handle_y - 2.0, 4.0, 4.0);
-									cr.fill().ok();
-								}
-							}
-						}
-						cr.set_dash(&[], 0.0);
-					}
-				}
-
+				cr.set_source_surface(&preview.ink, 0.0, 0.0)?;
+				cr.paint()?;
+			}
+			if !can_use_fast_dimmed {
+				cr.scale(scale_x, scale_y);
 				Self::dim_outside_regions(
 					&cr,
 					state,
@@ -595,23 +543,11 @@ impl AppState {
 					(offset_x, offset_y),
 					(width, height),
 				)?;
-
-				Self::draw_regions(&cr, state, extra_region, offset_x, offset_y)?;
-
-				if state.config.show_toolbar {
-					Self::draw_toolbar(
-						&cr,
-						width as f64,
-						state.active_tool,
-						(
-							state.current.0 - surface_data.output.logical_position.x as f64,
-							state.current.1 - surface_data.output.logical_position.y as f64,
-						),
-						&state.config,
-						&mut surface_data.cached_toolbar_icons,
-						surface_data.scale,
-					);
-				}
+				cr.identity_matrix();
+			}
+			for surface in &decorations {
+				cr.set_source_surface(surface, 0.0, 0.0)?;
+				cr.paint()?;
 			}
 		}
 
@@ -679,6 +615,155 @@ impl AppState {
 			return Ok(false);
 		}
 		Ok(self.commit_surface(surface_index, qh))
+	}
+
+	fn effect_rect(ann: &Annotation, surface: &SurfaceData) -> Option<(f64, f64, f64, f64)> {
+		let region = ann.rectangular_region()?;
+		let (sx, sy) = surface.scale;
+		Some((
+			(region.start.0 - f64::from(surface.output.logical_position.x)) * sx,
+			(region.start.1 - f64::from(surface.output.logical_position.y)) * sy,
+			region.width() * sx,
+			region.height() * sy,
+		))
+	}
+
+	fn annotation_damage(
+		surface: &mut SurfaceData,
+		state: &SelectionState,
+		full: RectangleInt,
+	) -> Result<Region> {
+		let damage = Region::create();
+		for preview in surface.annotation_previews.drain(
+			state
+				.annotations
+				.len()
+				.min(surface.annotation_previews.len())..,
+		) {
+			if let Some(bounds) = preview.bounds {
+				damage.union_rectangle(&bounds)?;
+			}
+		}
+		for (index, ann) in state.annotations.iter().enumerate() {
+			let selected = Some(index) == state.selected_annotation;
+			if let Some(previous) = surface.annotation_previews.get(index) {
+				if previous.selected == selected && previous.annotation == *ann {
+					continue;
+				}
+				if let Some(bounds) = previous.bounds {
+					damage.union_rectangle(&bounds)?;
+				}
+			}
+			let ink = RecordingSurface::create(Content::ColorAlpha, None)?;
+			let cr = Context::new(&ink)?;
+			cr.scale(surface.scale.0, surface.scale.1);
+			let effect = matches!(ann.tool, Tool::Blur | Tool::Pixelate);
+			if !effect {
+				ann.tool.behavior().render(&cr, ann, surface, &state.config);
+			}
+			if selected {
+				Self::draw_annotation_outline(&cr, ann, &surface.output);
+			}
+			let layer = Region::create();
+			if let Some(rect) = recording_bounds(&ink, full) {
+				layer.union_rectangle(&rect)?;
+			}
+			if effect
+				&& let Some((x, y, w, h)) = Self::effect_rect(ann, surface)
+				&& let Some(rect) =
+					clip_to_buffer(x.floor(), y.floor(), (x + w).ceil(), (y + h).ceil(), full)
+			{
+				layer.union_rectangle(&rect)?;
+			}
+			let bounds = (!layer.is_empty()).then(|| {
+				let bounds = RectangleInt::new(0, 0, 0, 0);
+				layer.extents(&bounds);
+				bounds
+			});
+			if let Some(bounds) = bounds {
+				damage.union_rectangle(&bounds)?;
+			}
+			let preview = AnnotationPreview {
+				annotation: ann.clone(),
+				selected,
+				ink,
+				bounds,
+			};
+			if let Some(slot) = surface.annotation_previews.get_mut(index) {
+				*slot = preview;
+			} else {
+				surface.annotation_previews.push(preview);
+			}
+		}
+		Ok(damage)
+	}
+
+	fn draw_annotation_outline(cr: &Context, ann: &Annotation, output: &OutputInfo) {
+		let offset_x = f64::from(output.logical_position.x);
+		let offset_y = f64::from(output.logical_position.y);
+		cr.set_source_rgba(1.0, 1.0, 1.0, 0.5);
+		cr.set_dash(&[5.0, 5.0], 0.0);
+		cr.set_line_width(1.0);
+
+		if ann.tool == Tool::Circle && ann.points.len() >= 2 {
+			let x1 = ann.points[0].0 - offset_x;
+			let y1 = ann.points[0].1 - offset_y;
+			let x2 = ann.points[1].0 - offset_x;
+			let y2 = ann.points[1].1 - offset_y;
+			let center = ((x1 + x2) * 0.5, (y1 + y2) * 0.5);
+			let radii = ((x2 - x1).abs() * 0.5 + 2.0, (y2 - y1).abs() * 0.5 + 2.0);
+			match cr.save() {
+				Ok(()) => {
+					cr.translate(center.0, center.1);
+					cr.scale(radii.0, radii.1);
+					cr.arc(0.0, 0.0, 1.0, 0.0, 2.0 * std::f64::consts::PI);
+					match cr.restore() {
+						Ok(()) => {
+							if let Err(e) = cr.stroke() {
+								eprintln!("failed to stroke selected ellipse: {e}");
+							}
+						}
+						Err(e) => eprintln!("failed to restore cairo state: {e}"),
+					}
+				}
+				Err(e) => eprintln!("failed to save cairo state: {e}"),
+			}
+		} else if !ann.points.is_empty() {
+			let mut min_x = ann.points[0].0;
+			let mut min_y = ann.points[0].1;
+			let mut max_x = ann.points[0].0;
+			let mut max_y = ann.points[0].1;
+			for p in &ann.points[1..] {
+				min_x = min_x.min(p.0);
+				min_y = min_y.min(p.1);
+				max_x = max_x.max(p.0);
+				max_y = max_y.max(p.1);
+			}
+			cr.rectangle(
+				min_x - offset_x - 5.0,
+				min_y - offset_y - 5.0,
+				max_x - min_x + 10.0,
+				max_y - min_y + 10.0,
+			);
+			cr.stroke().ok();
+
+			if ann.tool == Tool::SmartFill
+				&& let Some(region) = ann.rectangular_region()
+			{
+				cr.set_dash(&[], 0.0);
+				for (_, handle) in region.handle_positions() {
+					let handle_x = handle.0 - offset_x;
+					let handle_y = handle.1 - offset_y;
+					cr.set_source_rgba(0.0, 0.0, 0.0, 0.8);
+					cr.rectangle(handle_x - 4.0, handle_y - 4.0, 8.0, 8.0);
+					cr.fill().ok();
+					cr.set_source_rgb(1.0, 1.0, 1.0);
+					cr.rectangle(handle_x - 2.0, handle_y - 2.0, 4.0, 4.0);
+					cr.fill().ok();
+				}
+			}
+		}
+		cr.set_dash(&[], 0.0);
 	}
 
 	fn dim_outside_regions(
@@ -760,11 +845,27 @@ impl AppState {
 		Ok(())
 	}
 
+	fn toolbar_hover(
+		width: f64,
+		(mouse_x, mouse_y): (f64, f64),
+		config: &SelectionConfig,
+	) -> Option<usize> {
+		let item_width = config.toolbar_item_width;
+		let x = (width - item_width * Tool::all().len() as f64) / 2.0;
+		if mouse_y < config.toolbar_y || mouse_y > config.toolbar_y + config.toolbar_height {
+			return None;
+		}
+		(0..Tool::all().len()).find(|&index| {
+			let left = x + index as f64 * item_width;
+			mouse_x >= left && mouse_x < left + item_width
+		})
+	}
+
 	fn draw_toolbar(
 		cr: &Context,
 		width: f64,
 		active: Tool,
-		mouse: (f64, f64),
+		hovered: Option<usize>,
 		config: &SelectionConfig,
 		cached_icons: &mut Option<ImageSurface>,
 		scale: (f64, f64),
@@ -777,8 +878,6 @@ impl AppState {
 		let x = (width - total_w) / 2.0;
 		let y = config.toolbar_y;
 
-		let (mouse_x, mouse_y) = mouse;
-
 		graphics::set_source_color(cr, config.toolbar_background_color);
 		cr.rectangle(x, y, total_w, h);
 		cr.fill().ok();
@@ -789,8 +888,7 @@ impl AppState {
 			let tip = tool.behavior().tooltip();
 			let tx = x + i as f64 * item_w;
 
-			let is_hovered =
-				mouse_x >= tx && mouse_x < tx + item_w && mouse_y >= y && mouse_y <= y + h;
+			let is_hovered = hovered == Some(i);
 
 			if *tool == active {
 				graphics::set_source_color(cr, config.toolbar_active_color);
