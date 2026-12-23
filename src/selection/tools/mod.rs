@@ -32,6 +32,7 @@ use smithay_client_toolkit::seat::keyboard::Keysym;
 
 use crate::config::SelectionConfig;
 use crate::selection::backend::wayland::SurfaceData;
+use crate::selection::graphics::EffectLayout;
 use crate::selection::state::{Annotation, SelectionState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +111,7 @@ pub trait ToolBehavior: Send + Sync {
 		&self,
 		_img: &mut RgbaImage,
 		_ann: &Annotation,
-		_output: &OutputInfo,
+		_layout: &EffectLayout<'_>,
 		_config: &SelectionConfig,
 	) {
 	}

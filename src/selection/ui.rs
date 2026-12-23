@@ -422,13 +422,7 @@ impl SelectionUI {
 					}
 				}
 			} else {
-				let mut base = src_bgra.0.clone();
-				for pixel in base.as_mut().chunks_exact_mut(4) {
-					pixel.swap(0, 2); // BGRA to RGBA
-					pixel[3] = 255;
-				}
-				graphics::apply_annotations(&mut base, &state.annotations, info, &state.config)?;
-
+				let mut slices = Vec::new();
 				for selected in &state.regions {
 					let region_x = selected.start.0.floor() as i32;
 					let region_y = selected.start.1.floor() as i32;
@@ -438,55 +432,70 @@ impl SelectionUI {
 					let intersect_y = region_y.max(out_y);
 					let intersect_x2 = region_right.min(out_x + out_w);
 					let intersect_y2 = region_bottom.min(out_y + out_h);
-
-					if intersect_x < intersect_x2 && intersect_y < intersect_y2 {
-						let local_x = (((intersect_x - out_x) as f64 * scale_x).round() as u32)
-							.min(base.width());
-						let local_y = (((intersect_y - out_y) as f64 * scale_y).round() as u32)
-							.min(base.height());
-						let intersect_w = (((intersect_x2 - intersect_x) as f64 * scale_x).round()
-							as u32)
-							.min(base.width().saturating_sub(local_x));
-						let intersect_h = (((intersect_y2 - intersect_y) as f64 * scale_y).round()
-							as u32)
-							.min(base.height().saturating_sub(local_y));
-						let target_x = ((intersect_x - x) as f64 * max_scale_x).round() as i64;
-						let target_y = ((intersect_y - y) as f64 * max_scale_y).round() as i64;
-
-						if intersect_w > 0 && intersect_h > 0 {
-							let view = base.view(local_x, local_y, intersect_w, intersect_h);
-							if (scale_x - max_scale_x).abs() < 1e-4
-								&& (scale_y - max_scale_y).abs() < 1e-4
-							{
-								image::imageops::replace(
-									&mut final_img,
-									&*view,
-									target_x,
-									target_y,
-								);
-							} else {
-								let scaled_w = (((intersect_x2 - intersect_x) as f64 * max_scale_x)
-									.round() as u32)
-									.max(1);
-								let scaled_h = (((intersect_y2 - intersect_y) as f64 * max_scale_y)
-									.round() as u32)
-									.max(1);
-								let resized = image::imageops::resize(
-									&*view,
-									scaled_w,
-									scaled_h,
-									FilterType::Triangle,
-								);
-								image::imageops::replace(
-									&mut final_img,
-									&resized,
-									target_x,
-									target_y,
-								);
-							}
-							has_content = true;
-						}
+					if intersect_x >= intersect_x2 || intersect_y >= intersect_y2 {
+						continue;
 					}
+					let local_x =
+						(((intersect_x - out_x) as f64 * scale_x).round() as u32).min(src_w);
+					let local_y =
+						(((intersect_y - out_y) as f64 * scale_y).round() as u32).min(src_h);
+					let w = (((intersect_x2 - intersect_x) as f64 * scale_x).round() as u32)
+						.min(src_w - local_x);
+					let h = (((intersect_y2 - intersect_y) as f64 * scale_y).round() as u32)
+						.min(src_h - local_y);
+					if w == 0 || h == 0 {
+						continue;
+					}
+					let crop = graphics::ImageRect {
+						x: local_x,
+						y: local_y,
+						w,
+						h,
+					};
+					let target_x = ((intersect_x - x) as f64 * max_scale_x).round() as i64;
+					let target_y = ((intersect_y - y) as f64 * max_scale_y).round() as i64;
+					let scaled_w =
+						(((intersect_x2 - intersect_x) as f64 * max_scale_x).round() as u32).max(1);
+					let scaled_h =
+						(((intersect_y2 - intersect_y) as f64 * max_scale_y).round() as u32).max(1);
+					slices.push((crop, (target_x, target_y), (scaled_w, scaled_h)));
+				}
+
+				let Some(bounds) = slices
+					.iter()
+					.map(|(crop, _, _)| *crop)
+					.reduce(graphics::ImageRect::union)
+				else {
+					continue;
+				};
+				let (base, working_area) = graphics::crop_annotations(
+					&src_bgra.0,
+					&state.annotations,
+					info,
+					&state.config,
+					bounds,
+				)?;
+				let same_scale =
+					(scale_x - max_scale_x).abs() < 1e-4 && (scale_y - max_scale_y).abs() < 1e-4;
+				for (crop, (target_x, target_y), (scaled_w, scaled_h)) in slices {
+					let view = base.view(
+						crop.x - working_area.x,
+						crop.y - working_area.y,
+						crop.w,
+						crop.h,
+					);
+					if same_scale {
+						image::imageops::replace(&mut final_img, &*view, target_x, target_y);
+					} else {
+						let resized = image::imageops::resize(
+							&*view,
+							scaled_w,
+							scaled_h,
+							FilterType::Triangle,
+						);
+						image::imageops::replace(&mut final_img, &resized, target_x, target_y);
+					}
+					has_content = true;
 				}
 			}
 		}

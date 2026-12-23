@@ -2,7 +2,6 @@ mod reconstruction;
 
 use cairo::{Context, Extend, Filter, Format, ImageSurface, SurfacePattern};
 use image::RgbaImage;
-use libframr::OutputInfo;
 use smithay_client_toolkit::seat::keyboard::Keysym;
 
 use crate::config::{Color, SelectionConfig};
@@ -195,24 +194,16 @@ impl ToolBehavior for SmartFillTool {
 		&self,
 		image: &mut RgbaImage,
 		ann: &Annotation,
-		output: &OutputInfo,
+		layout: &graphics::EffectLayout<'_>,
 		_config: &SelectionConfig,
 	) {
-		let Some((left, top, right, bottom)) = ann
-			.rectangular_region()
-			.map(|region| region.integer_bounds())
-		else {
+		let Some((left, top, right, bottom)) = layout.smart_fill_region(ann) else {
 			return;
 		};
-		let scale_x = image.width() as f64 / output.logical_size.width.max(1) as f64;
-		let scale_y = image.height() as f64 / output.logical_size.height.max(1) as f64;
-		let output_left = output.logical_position.x as i64;
-		let output_top = output.logical_position.y as i64;
-
-		let phys_left = ((left - output_left) as f64 * scale_x).round() as i64;
-		let phys_top = ((top - output_top) as f64 * scale_y).round() as i64;
-		let phys_right = ((right - output_left) as f64 * scale_x).round() as i64;
-		let phys_bottom = ((bottom - output_top) as f64 * scale_y).round() as i64;
+		let x = i64::from(layout.origin.0);
+		let y = i64::from(layout.origin.1);
+		let (phys_left, phys_top, phys_right, phys_bottom) =
+			(left - x, top - y, right - x, bottom - y);
 
 		let clipped_left = phys_left.max(0);
 		let clipped_top = phys_top.max(0);

@@ -1,5 +1,4 @@
 use image::RgbaImage;
-use libframr::OutputInfo;
 use smithay_client_toolkit::seat::keyboard::Keysym;
 
 use crate::config::SelectionConfig;
@@ -58,32 +57,19 @@ impl ToolBehavior for PixelateTool {
 		&self,
 		img: &mut RgbaImage,
 		ann: &Annotation,
-		output: &OutputInfo,
+		layout: &graphics::EffectLayout<'_>,
 		config: &SelectionConfig,
 	) {
-		if ann.points.len() < 2 {
+		let Some(rect) = layout.region(ann) else {
 			return;
-		}
-		let scale_x = img.width() as f64 / output.logical_size.width.max(1) as f64;
-		let scale_y = img.height() as f64 / output.logical_size.height.max(1) as f64;
-		let (x1, y1) = (
-			(ann.points[0].0 - output.logical_position.x as f64) * scale_x,
-			(ann.points[0].1 - output.logical_position.y as f64) * scale_y,
-		);
-		let (x2, y2) = (
-			(ann.points[1].0 - output.logical_position.x as f64) * scale_x,
-			(ann.points[1].1 - output.logical_position.y as f64) * scale_y,
-		);
-		let bx = (x1.min(x2).max(0.0) as u32).min(img.width());
-		let by = (y1.min(y2).max(0.0) as u32).min(img.height());
-		let bw = ((x1 - x2).abs() as u32).min(img.width() - bx);
-		let bh = ((y1 - y2).abs() as u32).min(img.height() - by);
-		if bw > 0 && bh > 0 {
-			let scaled_block = ((config.pixelate_block_size as f64 * (scale_x + scale_y) * 0.5)
-				.round() as usize)
-				.max(1);
-			graphics::apply_pixelate(img, bx, by, bw, bh, scaled_block);
-		}
+		};
+		let x = rect.x - layout.origin.0;
+		let y = rect.y - layout.origin.1;
+		let (scale_x, scale_y) = layout.scale;
+		let scaled_block = ((config.pixelate_block_size as f64 * (scale_x + scale_y) * 0.5).round()
+			as usize)
+			.max(1);
+		graphics::apply_pixelate(img, x, y, rect.w, rect.h, scaled_block);
 	}
 
 	fn is_region_effect(&self) -> bool {

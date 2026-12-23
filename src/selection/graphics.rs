@@ -5,18 +5,135 @@ use libframr::OutputInfo;
 use pangocairo::functions::create_layout;
 
 use crate::config::{Color, SelectionConfig};
-use crate::selection::state::Annotation;
+use crate::selection::state::{Annotation, Tool};
 
-pub fn apply_annotations(
-	img: &mut RgbaImage,
+#[derive(Clone, Copy)]
+pub(super) struct ImageRect {
+	pub x: u32,
+	pub y: u32,
+	pub w: u32,
+	pub h: u32,
+}
+
+impl ImageRect {
+	pub fn union(self, other: Self) -> Self {
+		let x = self.x.min(other.x);
+		let y = self.y.min(other.y);
+		Self {
+			x,
+			y,
+			w: (self.x + self.w).max(other.x + other.w) - x,
+			h: (self.y + self.h).max(other.y + other.h) - y,
+		}
+	}
+
+	fn overlaps(self, other: Self) -> bool {
+		self.x < other.x + other.w
+			&& other.x < self.x + self.w
+			&& self.y < other.y + other.h
+			&& other.y < self.y + self.h
+	}
+}
+
+pub(crate) struct EffectLayout<'a> {
+	output: &'a OutputInfo,
+	source_size: (u32, u32),
+	pub(crate) scale: (f64, f64),
+	pub(crate) origin: (u32, u32),
+}
+
+impl EffectLayout<'_> {
+	pub(super) fn region(&self, ann: &Annotation) -> Option<ImageRect> {
+		if ann.tool == Tool::SmartFill {
+			let (x, y, right, bottom) = self.smart_fill_region(ann)?;
+			let x = x.clamp(0, i64::from(self.source_size.0)) as u32;
+			let y = y.clamp(0, i64::from(self.source_size.1)) as u32;
+			let right = right.clamp(0, i64::from(self.source_size.0)) as u32;
+			let bottom = bottom.clamp(0, i64::from(self.source_size.1)) as u32;
+			return (x < right && y < bottom).then(|| ImageRect {
+				x,
+				y,
+				w: right - x,
+				h: bottom - y,
+			});
+		}
+
+		let &[a, b, ..] = ann.points.as_slice() else {
+			return None;
+		};
+		let (sx, sy) = self.scale;
+		let ox = f64::from(self.output.logical_position.x);
+		let oy = f64::from(self.output.logical_position.y);
+		let (x1, x2) = ((a.0 - ox) * sx, (b.0 - ox) * sx);
+		let (y1, y2) = ((a.1 - oy) * sy, (b.1 - oy) * sy);
+		let (width, height) = self.source_size;
+		let x = (x1.min(x2).max(0.0) as u32).min(width);
+		let y = (y1.min(y2).max(0.0) as u32).min(height);
+		let w = ((x1 - x2).abs() as u32).min(width - x);
+		let h = ((y1 - y2).abs() as u32).min(height - y);
+		(w > 0 && h > 0).then_some(ImageRect { x, y, w, h })
+	}
+
+	pub(super) fn smart_fill_region(&self, ann: &Annotation) -> Option<(i64, i64, i64, i64)> {
+		let (left, top, right, bottom) = ann.rectangular_region()?.integer_bounds();
+		let origin = self.output.logical_position;
+		let (sx, sy) = self.scale;
+		Some((
+			((left - i64::from(origin.x)) as f64 * sx).round() as i64,
+			((top - i64::from(origin.y)) as f64 * sy).round() as i64,
+			((right - i64::from(origin.x)) as f64 * sx).round() as i64,
+			((bottom - i64::from(origin.y)) as f64 * sy).round() as i64,
+		))
+	}
+}
+
+pub(super) fn crop_annotations(
+	source: &RgbaImage,
 	annotations: &[Annotation],
 	output: &OutputInfo,
 	config: &SelectionConfig,
-) -> Result<()> {
-	for ann in annotations {
-		ann.tool.behavior().apply_effect(img, ann, output, config);
+	mut crop: ImageRect,
+) -> Result<(RgbaImage, ImageRect)> {
+	let mut layout = EffectLayout {
+		output,
+		source_size: source.dimensions(),
+		scale: (
+			source.width() as f64 / output.logical_size.width.max(1) as f64,
+			source.height() as f64 / output.logical_size.height.max(1) as f64,
+		),
+		origin: (0, 0),
+	};
+	let mut effects = Vec::new();
+	for ann in annotations.iter().rev() {
+		if ann.tool.behavior().is_region_effect()
+			&& let Some(rect) = layout.region(ann)
+			&& crop.overlaps(rect)
+		{
+			crop = crop.union(rect);
+			effects.push(ann);
+		}
 	}
+	layout.origin = (crop.x, crop.y);
+	let mut img = image::imageops::crop_imm(source, crop.x, crop.y, crop.w, crop.h).to_image();
+	for pixel in img.as_mut().as_chunks_mut::<4>().0 {
+		pixel.swap(0, 2);
+		pixel[3] = 255;
+	}
+	for ann in effects.into_iter().rev() {
+		ann.tool
+			.behavior()
+			.apply_effect(&mut img, ann, &layout, config);
+	}
+	draw_export_annotations(&mut img, annotations, &layout, config)?;
+	Ok((img, crop))
+}
 
+fn draw_export_annotations(
+	img: &mut RgbaImage,
+	annotations: &[Annotation],
+	layout: &EffectLayout<'_>,
+	config: &SelectionConfig,
+) -> Result<()> {
 	if annotations
 		.iter()
 		.all(|a| a.tool.behavior().is_region_effect())
@@ -40,14 +157,14 @@ pub fn apply_annotations(
 	.map_err(|e| anyhow!("failed to create cairo surface: {e}"))?;
 	{
 		let cr = Context::new(&surface).map_err(|e| anyhow!("failed to create context: {e}"))?;
-		let scale_x = w as f64 / output.logical_size.width.max(1) as f64;
-		let scale_y = h as f64 / output.logical_size.height.max(1) as f64;
+		cr.translate(-f64::from(layout.origin.0), -f64::from(layout.origin.1));
+		let (scale_x, scale_y) = layout.scale;
 		if (scale_x - 1.0).abs() > 1e-4 || (scale_y - 1.0).abs() > 1e-4 {
 			cr.scale(scale_x, scale_y);
 		}
 		for ann in annotations {
 			if !ann.tool.behavior().is_region_effect() {
-				draw_annotation(&cr, ann, output, config);
+				draw_annotation(&cr, ann, layout.output, config);
 			}
 		}
 	}
