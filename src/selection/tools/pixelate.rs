@@ -1,17 +1,13 @@
-use cairo::Context;
 use image::RgbaImage;
 use libframr::OutputInfo;
 use smithay_client_toolkit::seat::keyboard::Keysym;
 
 use crate::config::SelectionConfig;
-use crate::selection::backend::wayland::SurfaceData;
 use crate::selection::graphics;
 use crate::selection::state::{Annotation, SelectionState};
 use crate::selection::tools::{MouseButton, ToolBehavior};
 
-use super::helpers::{
-	begin_annotation, region_hit_test, region_rect, try_pick_annotation, two_point_motion,
-};
+use super::helpers::{begin_annotation, region_hit_test, try_pick_annotation, two_point_motion};
 
 pub struct PixelateTool;
 
@@ -92,21 +88,5 @@ impl ToolBehavior for PixelateTool {
 
 	fn is_region_effect(&self) -> bool {
 		true
-	}
-
-	fn render(
-		&self,
-		cr: &Context,
-		ann: &Annotation,
-		surface_data: &SurfaceData,
-		_config: &SelectionConfig,
-	) {
-		let offset_x = surface_data.output.logical_position.x as f64;
-		let offset_y = surface_data.output.logical_position.y as f64;
-		if let Some((x, y, w, h)) = region_rect(ann, offset_x, offset_y)
-			&& let Some(surface) = &surface_data.cached_pixelated_bg
-		{
-			graphics::paint_cached(cr, surface, (x, y, w, h), surface_data.scale);
-		}
 	}
 }

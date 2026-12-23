@@ -38,6 +38,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use crate::config::{Color, SelectionConfig};
+use crate::selection::effects::EffectPreviews;
 use crate::selection::{
 	graphics,
 	state::{SelectionRegion, SelectionState, Tool},
@@ -218,8 +219,7 @@ pub struct SurfaceData {
 	pub dimmed_background: Option<Vec<u8>>,
 	pub rendered_overlay: Option<(Region, bool)>,
 	pub damage: Region,
-	pub cached_blurred_bg: Option<ImageSurface>,
-	pub cached_pixelated_bg: Option<ImageSurface>,
+	pub(in crate::selection) effect_previews: EffectPreviews,
 	pub _layer: LayerSurface,
 	pub wl_surface: WlSurface,
 	pub _viewport: Option<WpViewport>,
@@ -245,8 +245,6 @@ pub struct AppState {
 
 	pub surfaces: Vec<SurfaceData>,
 	pub state: Arc<Mutex<SelectionState>>,
-
-	pub rx: std::sync::mpsc::Receiver<crate::selection::ui::UserEvent>,
 
 	pub exit: bool,
 	pub modifiers: Modifiers,
@@ -499,9 +497,29 @@ impl AppState {
 				}
 
 				for (idx, ann) in state.annotations.iter().enumerate() {
-					ann.tool
-						.behavior()
-						.render(&cr, ann, surface_data, &state.config);
+					if matches!(ann.tool, Tool::Blur | Tool::Pixelate) {
+						if let Some(region) = ann.rectangular_region() {
+							let rect = (
+								(region.start.0 - offset_x) * scale_x,
+								(region.start.1 - offset_y) * scale_y,
+								region.width() * scale_x,
+								region.height() * scale_y,
+							);
+							surface_data.effect_previews.paint(
+								&cr,
+								source,
+								(buf_w, buf_h),
+								rect,
+								ann.tool,
+								state.config,
+								(scale_x + scale_y) * 0.5,
+							)?;
+						}
+					} else {
+						ann.tool
+							.behavior()
+							.render(&cr, ann, surface_data, &state.config);
+					}
 
 					if Some(idx) == state.selected_annotation {
 						cr.set_source_rgba(1.0, 1.0, 1.0, 0.5);

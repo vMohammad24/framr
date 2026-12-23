@@ -22,39 +22,10 @@ use crate::selection::graphics;
 use crate::selection::state::{BgraImage, SelectionState, Tool};
 use crate::selection::window::{Window, get_windows};
 
-pub enum UserEvent {
-	BlurFinished {
-		surface_idx: usize,
-		blurred_img: BgraImage,
-	},
-	PixelateFinished {
-		surface_idx: usize,
-		pixelated_img: BgraImage,
-	},
-}
-
 pub struct SelectionUI {
 	outputs: Arc<Vec<(libframr::OutputInfo, BgraImage)>>,
 	prerendered_toolbar: Option<(Vec<u8>, i32, i32)>,
 	state: Arc<Mutex<SelectionState>>,
-}
-
-fn bgra_image_to_cairo_surface(img: BgraImage) -> Result<cairo::ImageSurface> {
-	let mut img = img.0;
-	let (w, h) = img.dimensions();
-	let stride = w as i32 * 4;
-	for px in img.as_mut().chunks_exact_mut(4) {
-		px[3] = 255;
-	}
-
-	cairo::ImageSurface::create_for_data(
-		img.into_raw(),
-		cairo::Format::ARgb32,
-		w as i32,
-		h as i32,
-		stride,
-	)
-	.map_err(|e| anyhow::anyhow!("failed to create cairo surface: {e}"))
 }
 
 impl SelectionUI {
@@ -148,8 +119,6 @@ impl SelectionUI {
 		let pool_size = std::cmp::max(1024 * 1024, total_buffer_size);
 		let pool = SlotPool::new(pool_size, &shm_state)?;
 
-		let (tx, rx) = std::sync::mpsc::channel();
-
 		let cursor_shape_manager = CursorShapeManager::bind(&globals, &qh).ok();
 
 		let mut app = AppState {
@@ -164,7 +133,6 @@ impl SelectionUI {
 			surfaces: Vec::new(),
 			state: self.state.clone(),
 			exit: false,
-			rx,
 			modifiers: Default::default(),
 			cursor_shape_device: None,
 		};
@@ -243,8 +211,7 @@ impl SelectionUI {
 				dimmed_background: None,
 				rendered_overlay: None,
 				damage: cairo::Region::create(),
-				cached_blurred_bg: None,
-				cached_pixelated_bg: None,
+				effect_previews: Default::default(),
 				_layer: layer,
 				wl_surface,
 				_viewport: viewport,
@@ -270,9 +237,6 @@ impl SelectionUI {
 			}
 		}
 
-		let mut blur_spawned = false;
-		let mut pixelate_spawned = false;
-
 		while !app.exit {
 			if let Some(control) = control {
 				if control.wait(Some(std::time::Duration::ZERO), None)? {
@@ -288,103 +252,6 @@ impl SelectionUI {
 				event_queue.dispatch_pending(&mut app)?;
 			} else {
 				event_queue.blocking_dispatch(&mut app)?;
-			}
-
-			if !blur_spawned || !pixelate_spawned {
-				let (active_tool, blur_radius, pixelate_block_size) = {
-					let state = app.state.lock().unwrap();
-					(
-						state.active_tool,
-						state.config.blur_radius,
-						state.config.pixelate_block_size,
-					)
-				};
-				if !pixelate_spawned && active_tool == Tool::Pixelate {
-					pixelate_spawned = true;
-					for (i, _) in self.outputs.iter().enumerate() {
-						let Some(surface) = app.surfaces.get(i) else {
-							continue;
-						};
-						let (bw, bh) = surface.buffer_dimensions;
-						let scale = ((surface.scale.0 + surface.scale.1) * 0.5) as f32;
-						let block = ((pixelate_block_size as f32 * scale).round() as usize).max(1);
-						let outputs = self.outputs.clone();
-						let tx = tx.clone();
-						let conn_handle = conn.clone();
-						std::thread::spawn(move || {
-							let src = &outputs[i].1.0;
-							let mut pixelated_img = if src.width() != bw || src.height() != bh {
-								image::imageops::resize(src, bw, bh, FilterType::Nearest)
-							} else {
-								src.clone()
-							};
-							graphics::apply_pixelate(&mut pixelated_img, 0, 0, bw, bh, block);
-							let _ = tx.send(UserEvent::PixelateFinished {
-								surface_idx: i,
-								pixelated_img: BgraImage(pixelated_img),
-							});
-							let _ = conn_handle.flush();
-						});
-					}
-				}
-				if !blur_spawned && active_tool == Tool::Blur {
-					blur_spawned = true;
-					for (i, _) in self.outputs.iter().enumerate() {
-						let Some(surface) = app.surfaces.get(i) else {
-							continue;
-						};
-						let (bw, bh) = surface.buffer_dimensions;
-						let scale = ((surface.scale.0 + surface.scale.1) * 0.5) as f32;
-						let outputs = self.outputs.clone();
-						let tx = tx.clone();
-						let conn_handle = conn.clone();
-						std::thread::spawn(move || {
-							let src = &outputs[i].1.0;
-							let mut blurred_img = if src.width() != bw || src.height() != bh {
-								image::imageops::resize(src, bw, bh, FilterType::Nearest)
-							} else {
-								src.clone()
-							};
-							graphics::apply_blur(
-								&mut blurred_img,
-								0,
-								0,
-								bw,
-								bh,
-								blur_radius * scale,
-							);
-							let _ = tx.send(UserEvent::BlurFinished {
-								surface_idx: i,
-								blurred_img: BgraImage(blurred_img),
-							});
-							let _ = conn_handle.flush();
-						});
-					}
-				}
-			}
-
-			while let Ok(event) = app.rx.try_recv() {
-				match event {
-					UserEvent::BlurFinished {
-						surface_idx,
-						blurred_img,
-					} => {
-						if let Some(sd) = app.surfaces.get_mut(surface_idx) {
-							sd.cached_blurred_bg = Some(bgra_image_to_cairo_surface(blurred_img)?);
-							app.state.lock().unwrap().dirty = true;
-						}
-					}
-					UserEvent::PixelateFinished {
-						surface_idx,
-						pixelated_img,
-					} => {
-						if let Some(sd) = app.surfaces.get_mut(surface_idx) {
-							sd.cached_pixelated_bg =
-								Some(bgra_image_to_cairo_surface(pixelated_img)?);
-							app.state.lock().unwrap().dirty = true;
-						}
-					}
-				}
 			}
 
 			let state_arc = app.state.clone();
