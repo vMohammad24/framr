@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 use libframr::FramrConnection;
+use std::io::{BufWriter, Write};
 
 mod app;
 mod cli;
@@ -14,7 +15,7 @@ mod sound;
 mod upload;
 mod utils;
 
-use crate::app::capture::{capture, get_capture_path};
+use crate::app::capture::{capture, encode_capture, get_capture_path};
 #[cfg(feature = "upload")]
 use crate::app::handle_upload;
 use crate::app::record::record;
@@ -125,33 +126,35 @@ fn run(cli: Cli, cfg: Option<AppConfig>) -> Result<()> {
 	#[cfg(not(feature = "upload"))]
 	let is_upload_action = false;
 
-	let (bytes_opt, raw_image_opt, path, filename, is_image, mime_type) = if cli.record {
+	let (image_opt, path, filename) = if cli.record {
 		let Some((path, filename)) = record(&cli, cfg.as_ref(), is_upload_action)? else {
 			return Ok(());
 		};
-		(
-			None,
-			None,
-			path,
-			filename,
-			false,
-			"application/octet-stream",
-		)
+		(None, path, filename)
 	} else {
-		let (img_bytes, raw_img, region, cached_windows, img_format) = capture(&cli, cfg.as_ref())?;
+		let (image, region, cached_windows, format) = capture(&cli, cfg.as_ref())?;
 		let (path, filename) =
-			get_capture_path(&cli, cfg.as_ref(), region, cached_windows, img_format)?;
-		(
-			Some(img_bytes),
-			Some(raw_img),
-			path,
-			filename,
-			true,
-			img_format.mime_type(),
-		)
+			get_capture_path(&cli, cfg.as_ref(), region, cached_windows, format)?;
+		(Some((image, format)), path, filename)
 	};
 
-	let notif_image = raw_image_opt.as_ref().map(NotificationImage::Rgba);
+	let is_image = image_opt.is_some();
+	let quality = cfg.as_ref().and_then(|c| c.image_quality).unwrap_or(90);
+	let mime_type = image_opt
+		.as_ref()
+		.map_or("application/octet-stream", |(_, format)| format.mime_type());
+	let bytes_opt = image_opt
+		.as_ref()
+		.filter(|_| action != DefaultAction::Save)
+		.map(|(image, format)| {
+			let mut bytes = Vec::with_capacity((image.as_raw().len() / 4).max(65536));
+			encode_capture(image, *format, quality, &mut bytes)?;
+			Ok::<_, anyhow::Error>(bytes)
+		})
+		.transpose()?;
+	let notif_image = image_opt
+		.as_ref()
+		.map(|(image, _)| NotificationImage::Rgba(image));
 
 	#[cfg(not(feature = "upload"))]
 	let _ = filename;
@@ -222,20 +225,28 @@ fn run(cli: Cli, cfg: Option<AppConfig>) -> Result<()> {
 			}
 		}
 		DefaultAction::Save | DefaultAction::SaveAndCopy => {
+			let write_capture = |sink: &mut dyn Write| -> Result<()> {
+				if let Some(bytes) = &bytes_opt {
+					sink.write_all(bytes)?;
+				} else if let Some((image, format)) = &image_opt {
+					encode_capture(image, *format, quality, &mut *sink)?;
+				} else {
+					anyhow::bail!("Only screenshots can be written to stdout");
+				}
+				sink.flush()?;
+				Ok(())
+			};
+
 			if path.as_os_str() == "-" {
-				let bytes = bytes_opt
-					.as_ref()
-					.ok_or_else(|| anyhow::anyhow!("Only screenshots can be written to stdout"))?;
-				std::io::Write::write_all(&mut std::io::stdout(), bytes)?;
-				if action == DefaultAction::SaveAndCopy {
+				write_capture(&mut BufWriter::new(std::io::stdout().lock()))?;
+				if let Some(bytes) = &bytes_opt {
 					copy_to_clipboard(bytes, mime_type)?;
 				}
 				return Ok(());
 			}
-			let path = if let Some(ref bytes) = bytes_opt {
-				use std::io::Write;
+			let path = if is_image {
 				let mut file = app::output::stage(&path, &cli)?;
-				file.write_all(bytes)?;
+				write_capture(&mut BufWriter::new(&mut file))?;
 				app::output::publish(file, &path, &cli)?
 			} else {
 				path

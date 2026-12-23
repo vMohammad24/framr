@@ -2,7 +2,6 @@ use anyhow::Result;
 use image::RgbaImage;
 use libframr::{FramrConnection, LogicalRegion, OutputImageFormat};
 use std::fmt::Write as _;
-use std::io::Cursor;
 use std::path::PathBuf;
 
 use crate::cli::Cli;
@@ -32,7 +31,6 @@ pub fn capture(
 	cli: &Cli,
 	cfg: Option<&AppConfig>,
 ) -> Result<(
-	Vec<u8>,
 	RgbaImage,
 	Option<LogicalRegion>,
 	Option<Vec<Window>>,
@@ -97,15 +95,20 @@ pub fn capture(
 		}
 	};
 
-	let mut buf = Cursor::new(Vec::with_capacity(
-		(image.width() as usize * image.height() as usize).max(65536),
-	));
-	let quality = cfg.and_then(|c| c.image_quality).unwrap_or(90);
+	Ok((image, region, cached_windows, image_format))
+}
 
+pub fn encode_capture(
+	image: &RgbaImage,
+	image_format: OutputImageFormat,
+	quality: u8,
+	writer: impl std::io::Write,
+) -> Result<()> {
 	use image::ImageEncoder;
+
 	match image_format {
 		OutputImageFormat::Png => {
-			image::codecs::png::PngEncoder::new(&mut buf).write_image(
+			image::codecs::png::PngEncoder::new(writer).write_image(
 				image.as_raw(),
 				image.width(),
 				image.height(),
@@ -113,20 +116,11 @@ pub fn capture(
 			)?;
 		}
 		OutputImageFormat::Jpeg => {
-			let raw = image.as_raw();
-			let mut rgb = Vec::with_capacity((raw.len() / 4) * 3);
-			for px in raw.chunks_exact(4) {
-				rgb.extend_from_slice(&px[..3]);
-			}
-			image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality).write_image(
-				&rgb,
-				image.width(),
-				image.height(),
-				image::ColorType::Rgb8.into(),
-			)?;
+			image::codecs::jpeg::JpegEncoder::new_with_quality(writer, quality)
+				.encode_image(image)?;
 		}
 		OutputImageFormat::WebP => {
-			image::codecs::webp::WebPEncoder::new_lossless(&mut buf).write_image(
+			image::codecs::webp::WebPEncoder::new_lossless(writer).write_image(
 				image.as_raw(),
 				image.width(),
 				image.height(),
@@ -134,13 +128,7 @@ pub fn capture(
 			)?;
 		}
 	}
-	Ok((
-		buf.into_inner(),
-		image,
-		region,
-		cached_windows,
-		image_format,
-	))
+	Ok(())
 }
 
 pub fn get_capture_path(
