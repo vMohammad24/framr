@@ -15,7 +15,7 @@ mod sound;
 mod upload;
 mod utils;
 
-use crate::app::capture::{capture, encode_capture, get_capture_path};
+use crate::app::capture::{CaptureImage, capture, encode_capture, get_capture_path};
 #[cfg(feature = "upload")]
 use crate::app::handle_upload;
 use crate::app::record::record;
@@ -147,14 +147,16 @@ fn run(cli: Cli, cfg: Option<AppConfig>) -> Result<()> {
 		.as_ref()
 		.filter(|_| action != DefaultAction::Save)
 		.map(|(image, format)| {
-			let mut bytes = Vec::with_capacity((image.as_raw().len() / 4).max(65536));
+			let (width, height) = image.dimensions();
+			let mut bytes = Vec::with_capacity((width as usize * height as usize).max(65536));
 			encode_capture(image, *format, quality, &mut bytes)?;
 			Ok::<_, anyhow::Error>(bytes)
 		})
 		.transpose()?;
-	let notif_image = image_opt
-		.as_ref()
-		.map(|(image, _)| NotificationImage::Rgba(image));
+	let notif_image = image_opt.as_ref().map(|(image, _)| match image {
+		CaptureImage::Rgba(image) => NotificationImage::Rgba(image),
+		CaptureImage::Rows(rows) => NotificationImage::Rows(rows),
+	});
 
 	#[cfg(not(feature = "upload"))]
 	let _ = filename;

@@ -43,6 +43,7 @@
             mesa
             libgbm
             libdrm
+            libva-minimal
             ffmpeg
             alsa-lib
             pipewire

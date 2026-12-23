@@ -14,6 +14,34 @@ use crate::selection::window::{Window, get_window_at_pos, get_windows};
 #[cfg(not(feature = "annotations"))]
 pub struct Window;
 
+pub enum CaptureImage {
+	Rgba(RgbaImage),
+	Rows(libframr::ScreenshotRows),
+}
+
+impl CaptureImage {
+	fn from_rows(
+		format: OutputImageFormat,
+		rows: impl FnOnce() -> Result<Option<libframr::ScreenshotRows>>,
+		image: impl FnOnce() -> Result<RgbaImage>,
+	) -> Result<Self> {
+		if format == OutputImageFormat::Png
+			&& let Some(rows) = rows()?
+		{
+			Ok(Self::Rows(rows))
+		} else {
+			Ok(Self::Rgba(image()?))
+		}
+	}
+
+	pub fn dimensions(&self) -> (u32, u32) {
+		match self {
+			Self::Rgba(image) => image.dimensions(),
+			Self::Rows(rows) => rows.dimensions(),
+		}
+	}
+}
+
 pub fn resolve_output(cli: &Cli, default_pattern: &str, default_ext: &str) -> Result<PathBuf> {
 	let pattern = cli.filename.as_deref().unwrap_or(default_pattern);
 	let mut filename = String::new();
@@ -31,7 +59,7 @@ pub fn capture(
 	cli: &Cli,
 	cfg: Option<&AppConfig>,
 ) -> Result<(
-	RgbaImage,
+	CaptureImage,
 	Option<LogicalRegion>,
 	Option<Vec<Window>>,
 	OutputImageFormat,
@@ -68,7 +96,15 @@ pub fn capture(
 	let (image, region, cached_windows) = if cli.last {
 		let conn = FramrConnection::new()?;
 		let r = crate::app::load_last_region()?;
-		(conn.screenshot_region(&r, cli.cursor)?, Some(r), None)
+		(
+			CaptureImage::from_rows(
+				image_format,
+				|| conn.screenshot_region_rows(&r, cli.cursor),
+				|| conn.screenshot_region(&r, cli.cursor),
+			)?,
+			Some(r),
+			None,
+		)
 	} else {
 		match method {
 			#[cfg(feature = "annotations")]
@@ -80,17 +116,33 @@ pub fn capture(
 					.ok_or_else(|| anyhow::anyhow!("Selection cancelled"))?;
 				let img = img.ok_or_else(|| anyhow::anyhow!("Failed to capture image"))?;
 				crate::app::save_last_region(&r);
-				(img, Some(r), Some(windows))
+				(CaptureImage::Rgba(img), Some(r), Some(windows))
 			}
 			Some(DefaultCaptureMethod::Screen) => {
 				let conn = FramrConnection::new()?;
 				let screen_num = screen.unwrap_or(0);
 				let output = conn.get_output(screen_num)?;
-				(conn.screenshot_output(&output, cli.cursor)?, None, None)
+				(
+					CaptureImage::from_rows(
+						image_format,
+						|| conn.screenshot_output_rows(&output, cli.cursor),
+						|| conn.screenshot_output(&output, cli.cursor),
+					)?,
+					None,
+					None,
+				)
 			}
 			_ => {
 				let conn = FramrConnection::new()?;
-				(conn.screenshot_all(cli.cursor)?, None, None)
+				(
+					CaptureImage::from_rows(
+						image_format,
+						|| conn.screenshot_all_rows(cli.cursor),
+						|| conn.screenshot_all(cli.cursor),
+					)?,
+					None,
+					None,
+				)
 			}
 		}
 	};
@@ -99,12 +151,38 @@ pub fn capture(
 }
 
 pub fn encode_capture(
-	image: &RgbaImage,
+	image: &CaptureImage,
 	image_format: OutputImageFormat,
 	quality: u8,
 	writer: impl std::io::Write,
 ) -> Result<()> {
 	use image::ImageEncoder;
+
+	let image = match image {
+		CaptureImage::Rgba(image) => image,
+		CaptureImage::Rows(rows) => {
+			use std::io::Write;
+			let (width, height) = rows.dimensions();
+			let mut encoder = png::Encoder::new(writer, width, height);
+			encoder.set_color(png::ColorType::Rgba);
+			encoder.set_compression(png::Compression::Fast);
+			encoder.set_filter(png::Filter::Adaptive);
+			let mut encoder = encoder.write_header()?;
+			let mut stream = encoder.stream_writer()?;
+			let mut row = vec![0; width as usize * 4];
+			for y in 0..height {
+				rows.read_row(y, &mut row)?;
+				stream.write_all(&row)?;
+				if y % 32 == 31 {
+					rows.release_resident_pages();
+				}
+			}
+			rows.release_resident_pages();
+			stream.finish()?;
+			encoder.finish()?;
+			return Ok(());
+		}
+	};
 
 	match image_format {
 		OutputImageFormat::Png => {

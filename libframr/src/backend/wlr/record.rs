@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use image::{ImageBuffer, Rgba, RgbaImage};
+use image::RgbaImage;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::pipe::{PipeFlags, pipe_with};
@@ -21,11 +21,10 @@ use crate::backend::wlr::shm::{
 	ShmPool, ShmPoolError, WlBufferGuard, WlFrameGuard, allocate_shm_buffer, pixel_format_to_wl_shm,
 };
 use crate::backend::{CaptureBackend, RecordingHandle};
-use crate::convert::{CapturePixelOrder, convert_to_bgra, convert_to_rgba};
+use crate::convert::{CapturePixelOrder, frame_image};
 use crate::encoding::FrameMessage;
 use crate::error::FramrError;
 use crate::output::{BgraImage, FrameFormat, LogicalRegion, OutputInfo};
-use crate::transform::apply_transform;
 use crate::{Frame, FrameData};
 
 fn select_recording_device(mut config: RecordingConfig) -> Result<RecordingConfig> {
@@ -53,119 +52,48 @@ impl CaptureBackend for WlrBackend {
 		region: Option<LogicalRegion>,
 		include_cursor: bool,
 	) -> Result<RgbaImage> {
-		let wl_output = self
-			.wl_outputs
-			.get(output.id)
-			.ok_or_else(|| anyhow::anyhow!("WlOutput not found for id {}", output.id))?;
+		frame_image(
+			self.capture_frame(output, region, include_cursor)?,
+			CapturePixelOrder::Rgba,
+		)
+	}
 
-		let region_raw = region.map(|r| {
-			(
-				r.position.x - output.logical_position.x,
-				r.position.y - output.logical_position.y,
-				r.size.width as i32,
-				r.size.height as i32,
-			)
-		});
-
-		let hw_size = (
-			output.physical_size.width as i32,
-			output.physical_size.height as i32,
-		);
-		let frame = self.capture_output_raw(
-			wl_output,
-			output.transform,
-			hw_size,
-			region_raw,
+	fn capture_output_rows(
+		&self,
+		output: &OutputInfo,
+		region: Option<LogicalRegion>,
+		include_cursor: bool,
+	) -> Result<Option<crate::ScreenshotRows>> {
+		Ok(Some(crate::ScreenshotRows::single(self.capture_frame(
+			output,
+			region,
 			include_cursor,
-		)?;
+		)?)))
+	}
 
-		let frame_format = frame.format;
-		let frame_transform = frame.transform;
-		let stride = frame_format.stride as usize;
-		let row_size = frame_format.width as usize * frame_format.format.bytes_per_pixel();
-		let height = frame_format.height as usize;
-
-		let mut raw = {
-			let bytes = frame.bytes()?;
-			let slice = bytes.as_ref();
-			if stride == row_size {
-				slice[..row_size * height].to_vec()
-			} else {
-				let mut packed = Vec::with_capacity(row_size * height);
-				for row in slice.chunks_exact(stride).take(height) {
-					packed.extend_from_slice(&row[..row_size]);
-				}
-				packed
-			}
-		};
-		drop(frame);
-
-		convert_to_rgba(&mut raw, frame_format.format)
-			.ok_or_else(|| anyhow::anyhow!("unsupported pixel format"))?;
-
-		let width = frame_format.width as u32;
-		let height = frame_format.height as u32;
-
-		let image = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, raw)
-			.ok_or_else(|| anyhow::anyhow!("failed to create image buffer"))?;
-
-		Ok(apply_transform(image, frame_transform))
+	fn capture_all_rows(&self, include_cursor: bool) -> Result<Option<crate::ScreenshotRows>> {
+		Ok(Some(crate::ScreenshotRows::desktop(
+			self.capture_desktop_frames(include_cursor)?,
+		)?))
 	}
 
 	fn capture_each_output_bgra(
 		&self,
 		include_cursor: bool,
 	) -> Result<Vec<(OutputInfo, BgraImage)>> {
-		let captured = self.capture_all_outputs_raw(include_cursor, CapturePixelOrder::Bgra)?;
-		Ok(captured
+		self.capture_desktop_frames(include_cursor)?
 			.into_iter()
-			.map(|(output, img)| (output, BgraImage(img)))
-			.collect())
+			.map(|(output, frame)| {
+				Ok((
+					output,
+					BgraImage(frame_image(frame, CapturePixelOrder::Bgra)?),
+				))
+			})
+			.collect()
 	}
 
 	fn capture_all_outputs(&self, include_cursor: bool) -> Result<RgbaImage> {
-		let outputs = &self.outputs;
-		let bounds = crate::output::bounding_region(outputs)
-			.ok_or::<anyhow::Error>(FramrError::NoOutputs.into())?;
-
-		let captured = self.capture_all_outputs_raw(include_cursor, CapturePixelOrder::Rgba)?;
-
-		let mut scale_x = 1.0_f64;
-		let mut scale_y = 1.0_f64;
-		for (output, image) in &captured {
-			scale_x = scale_x.max(image.width() as f64 / output.logical_size.width.max(1) as f64);
-			scale_y = scale_y.max(image.height() as f64 / output.logical_size.height.max(1) as f64);
-		}
-
-		let total_width = (bounds.size.width as f64 * scale_x).round() as u32;
-		let total_height = (bounds.size.height as f64 * scale_y).round() as u32;
-		let mut composite = RgbaImage::new(total_width.max(1), total_height.max(1));
-
-		for (output, image) in captured {
-			let x0 =
-				((output.logical_position.x - bounds.position.x) as f64 * scale_x).round() as i64;
-			let y0 =
-				((output.logical_position.y - bounds.position.y) as f64 * scale_y).round() as i64;
-			let x1 = ((output.logical_position.x as i64 + output.logical_size.width as i64
-				- bounds.position.x as i64) as f64
-				* scale_x)
-				.round() as i64;
-			let y1 = ((output.logical_position.y as i64 + output.logical_size.height as i64
-				- bounds.position.y as i64) as f64
-				* scale_y)
-				.round() as i64;
-			let w = (x1 - x0).max(1) as u32;
-			let h = (y1 - y0).max(1) as u32;
-
-			let image = if image.width() != w || image.height() != h {
-				image::imageops::resize(&image, w, h, image::imageops::FilterType::Triangle)
-			} else {
-				image
-			};
-			image::imageops::replace(&mut composite, &image, x0, y0);
-		}
-
-		Ok(composite)
+		crate::ScreenshotRows::desktop(self.capture_desktop_frames(include_cursor)?)?.into_image()
 	}
 
 	fn start_recording(
@@ -283,7 +211,19 @@ impl CaptureBackend for WlrBackend {
 
 		let num_outputs = intersecting.len();
 		let dmabuf_device = recording_config.vaapi_device.clone();
-		let enable_dmabuf = false;
+		let enable_dmabuf = num_outputs > 1
+			&& matches!(
+				recording_config.backend,
+				crate::EncoderBackend::Vaapi | crate::EncoderBackend::Auto
+			) && dmabuf_device.is_some()
+			&& intersecting
+				.iter()
+				.enumerate()
+				.all(|(index, (_, region, _))| {
+					intersecting[..index]
+						.iter()
+						.all(|(_, previous, _)| region.intersection(previous).is_none())
+				});
 		let frame_interval = Duration::from_secs(1)
 			.checked_div(recording_config.fps)
 			.ok_or_else(|| anyhow::anyhow!("recording FPS must be greater than zero"))?;
@@ -352,11 +292,40 @@ impl CaptureBackend for WlrBackend {
 }
 
 impl WlrBackend {
-	fn capture_all_outputs_raw(
+	fn capture_frame(
 		&self,
+		output: &OutputInfo,
+		region: Option<LogicalRegion>,
 		include_cursor: bool,
-		pixel_order: CapturePixelOrder,
-	) -> Result<Vec<(OutputInfo, RgbaImage)>> {
+	) -> Result<Frame> {
+		let wl_output = self
+			.wl_outputs
+			.get(output.id)
+			.ok_or_else(|| anyhow::anyhow!("WlOutput not found for id {}", output.id))?;
+
+		let region_raw = region.map(|r| {
+			(
+				r.position.x - output.logical_position.x,
+				r.position.y - output.logical_position.y,
+				r.size.width as i32,
+				r.size.height as i32,
+			)
+		});
+
+		let hw_size = (
+			output.physical_size.width as i32,
+			output.physical_size.height as i32,
+		);
+		self.capture_output_raw(
+			wl_output,
+			output.transform,
+			hw_size,
+			region_raw,
+			include_cursor,
+		)
+	}
+
+	fn capture_desktop_frames(&self, include_cursor: bool) -> Result<Vec<(OutputInfo, Frame)>> {
 		let outputs = &self.outputs;
 		if outputs.is_empty() {
 			return Err(FramrError::NoOutputs.into());
@@ -417,49 +386,18 @@ impl WlrBackend {
 		drop(frames);
 
 		let mut captured = Vec::with_capacity(outputs.len());
-
-		for (i, ((buffer, file, mmap, frame_format), output)) in
-			buffers_files.into_iter().zip(outputs.iter()).enumerate()
+		for (i, ((_, _, mmap, format), output)) in
+			buffers_files.into_iter().zip(outputs).enumerate()
 		{
-			if state.slots[i].frame_state == FrameState::Failed {
+			let slot = &state.slots[i];
+			if slot.frame_state == FrameState::Failed {
 				return Err(FramrError::FrameCaptureFailed.into());
 			}
-
-			let stride = frame_format.stride as usize;
-			let row_size = frame_format.width as usize * frame_format.format.bytes_per_pixel();
-			let height = frame_format.height as usize;
-
-			let mut raw = if stride == row_size {
-				mmap[..row_size * height].to_vec()
-			} else {
-				let mut packed = Vec::with_capacity(row_size * height);
-				for row in mmap.chunks_exact(stride).take(height) {
-					packed.extend_from_slice(&row[..row_size]);
-				}
-				packed
-			};
-			drop(mmap);
-			drop(file);
-			drop(buffer);
-
-			let ok = match pixel_order {
-				CapturePixelOrder::Bgra => convert_to_bgra(&mut raw, frame_format.format),
-				CapturePixelOrder::Rgba => convert_to_rgba(&mut raw, frame_format.format).is_some(),
-			};
-			if !ok {
-				return Err(anyhow::anyhow!("unsupported pixel format"));
-			}
-
-			let width = frame_format.width as u32;
-			let height = frame_format.height as u32;
-
-			let image = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, raw)
-				.ok_or_else(|| anyhow::anyhow!("failed to create image buffer"))?;
-
-			let image = apply_transform(image, state.slots[i].transform);
-			captured.push((output.clone(), image));
+			captured.push((
+				output.clone(),
+				Frame::from_shm(Arc::new(mmap), format, slot.transform, Duration::ZERO),
+			));
 		}
-
 		Ok(captured)
 	}
 

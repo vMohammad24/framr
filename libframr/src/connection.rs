@@ -56,6 +56,36 @@ impl FramrConnection {
 		self.backend.capture_output(output, None, include_cursor)
 	}
 
+	pub fn screenshot_output_rows(
+		&self,
+		output: &OutputInfo,
+		include_cursor: bool,
+	) -> Result<Option<crate::ScreenshotRows>> {
+		self.backend
+			.capture_output_rows(output, None, include_cursor)
+	}
+
+	pub fn screenshot_region_rows(
+		&self,
+		region: &LogicalRegion,
+		include_cursor: bool,
+	) -> Result<Option<crate::ScreenshotRows>> {
+		let outputs = self.backend.get_outputs()?;
+		if let Some(output) = outputs.iter().find(|output| output.contains(region)) {
+			return self
+				.backend
+				.capture_output_rows(output, Some(*region), include_cursor);
+		}
+		Ok(None)
+	}
+
+	pub fn screenshot_all_rows(
+		&self,
+		include_cursor: bool,
+	) -> Result<Option<crate::ScreenshotRows>> {
+		self.backend.capture_all_rows(include_cursor)
+	}
+
 	pub fn screenshot_each_output_bgra(
 		&self,
 		include_cursor: bool,

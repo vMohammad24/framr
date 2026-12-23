@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -31,26 +31,11 @@ impl CapturedFrame {
 		let FrameData::DmaBuf(dmabuf) = &self.frame.data else {
 			return Ok(());
 		};
-		let mut fence = libc::pollfd {
-			fd: dmabuf.planes[0].fd.as_raw_fd(),
-			events: libc::POLLOUT,
-			revents: 0,
-		};
-		let result = loop {
-			let result = unsafe { libc::poll(&mut fence, 1, 3000) };
-			if result >= 0
-				|| std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-			{
-				break result;
-			}
-		};
-		if result > 0
-			&& fence.revents & (libc::POLLOUT | libc::POLLERR | libc::POLLNVAL) == libc::POLLOUT
-		{
-			return Ok(());
+		let result = dmabuf.wait_writable();
+		if result.is_err() {
+			self.release.take();
 		}
-		self.release.take();
-		Err(anyhow!("PipeWire DMA-BUF did not become ready for reuse"))
+		result
 	}
 }
 

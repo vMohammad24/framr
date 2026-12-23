@@ -4,6 +4,7 @@ pub use frame::{DmaBuf, DmaBufPlane, Frame, FrameBytes, FrameData};
 pub use output::{
 	BgraImage, FrameFormat, LogicalRegion, OutputInfo, PixelFormat, Position, Size, Transform,
 };
+pub use screenshot::ScreenshotRows;
 pub mod backend;
 mod buffer;
 mod connection;
@@ -13,6 +14,7 @@ mod error;
 mod frame;
 mod gpu;
 mod output;
+mod screenshot;
 mod transform;
 
 use serde::{Deserialize, Serialize};

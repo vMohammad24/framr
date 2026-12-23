@@ -18,6 +18,19 @@ pub trait CaptureBackend: Send + Sync {
 	) -> Result<RgbaImage>;
 	fn capture_all_outputs(&self, include_cursor: bool) -> Result<RgbaImage>;
 
+	fn capture_output_rows(
+		&self,
+		_output: &OutputInfo,
+		_region: Option<LogicalRegion>,
+		_include_cursor: bool,
+	) -> Result<Option<crate::ScreenshotRows>> {
+		Ok(None)
+	}
+
+	fn capture_all_rows(&self, _include_cursor: bool) -> Result<Option<crate::ScreenshotRows>> {
+		Ok(None)
+	}
+
 	fn capture_each_output_bgra(
 		&self,
 		include_cursor: bool,

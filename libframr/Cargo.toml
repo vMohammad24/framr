@@ -22,3 +22,7 @@ crossbeam-channel = "0.5"
 serde = { version = "1.0", features = ["derive"] }
 strum = { version = "0.28", features = ["derive"] }
 thiserror = "2"
+
+[build-dependencies]
+bindgen = { version = "0.73", default-features = false, features = ["runtime"] }
+pkg-config = "0.3"

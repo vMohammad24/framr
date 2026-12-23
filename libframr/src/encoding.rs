@@ -2,6 +2,7 @@ mod audio;
 mod converter;
 mod pipewire;
 mod vaapi;
+mod vaapi_vpp;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -76,6 +77,18 @@ enum ActiveBackend {
 	Vaapi(VaapiFrames),
 }
 
+#[derive(Clone, Copy)]
+enum VideoInput<'a> {
+	Capture(&'a Frame),
+	Composite {
+		width: u32,
+		height: u32,
+		tiles: &'a [CompositeOutput],
+		frames: &'a [(Frame, usize)],
+		direct: bool,
+	},
+}
+
 struct VideoWriter {
 	output: ffmpeg::format::context::Output,
 	encoder: ffmpeg::encoder::video::Encoder,
@@ -88,6 +101,14 @@ struct VideoWriter {
 
 impl VideoWriter {
 	fn new(path: &Path, first_frame: &Frame, config: &RecordingConfig) -> Result<Self> {
+		Self::new_with_input(path, VideoInput::Capture(first_frame), config)
+	}
+
+	fn new_with_input(
+		path: &Path,
+		input: VideoInput<'_>,
+		config: &RecordingConfig,
+	) -> Result<Self> {
 		if config.fps == 0 {
 			return Err(anyhow!("recording FPS must be greater than zero"));
 		}
@@ -105,35 +126,32 @@ impl VideoWriter {
 		}
 		let mut writer = match config.backend {
 			EncoderBackend::Software => {
-				Self::new_with_backend(path, first_frame, config, EncoderBackend::Software)
+				Self::new_with_backend(path, input, config, EncoderBackend::Software)
 			}
 			EncoderBackend::Vaapi => {
-				Self::new_with_backend(path, first_frame, config, EncoderBackend::Vaapi)
+				Self::new_with_backend(path, input, config, EncoderBackend::Vaapi)
 			}
 			EncoderBackend::Nvenc => {
-				Self::new_with_backend(path, first_frame, config, EncoderBackend::Nvenc)
+				Self::new_with_backend(path, input, config, EncoderBackend::Nvenc)
 			}
-			EncoderBackend::Auto => Self::new_with_backend(
-				path,
-				first_frame,
-				config,
-				EncoderBackend::Vaapi,
-			)
-			.or_else(|_| {
-				if config.encoder == VideoEncoder::VP9 {
-					Self::new_with_backend(path, first_frame, config, EncoderBackend::Software)
-				} else {
-					Self::new_with_backend(path, first_frame, config, EncoderBackend::Nvenc)
-						.or_else(|_| {
-							Self::new_with_backend(
-								path,
-								first_frame,
-								config,
-								EncoderBackend::Software,
-							)
-						})
-				}
-			}),
+			EncoderBackend::Auto => {
+				Self::new_with_backend(path, input, config, EncoderBackend::Vaapi).or_else(|_| {
+					if config.encoder == VideoEncoder::VP9 {
+						Self::new_with_backend(path, input, config, EncoderBackend::Software)
+					} else {
+						Self::new_with_backend(path, input, config, EncoderBackend::Nvenc).or_else(
+							|_| {
+								Self::new_with_backend(
+									path,
+									input,
+									config,
+									EncoderBackend::Software,
+								)
+							},
+						)
+					}
+				})
+			}
 		}?;
 		for (capture, monitor) in captures {
 			writer.audio.push(audio::Track::new(
@@ -155,17 +173,21 @@ impl VideoWriter {
 
 	fn new_with_backend(
 		path: &Path,
-		first_frame: &Frame,
+		input: VideoInput<'_>,
 		config: &RecordingConfig,
 		backend: EncoderBackend,
 	) -> Result<Self> {
 		let use_vaapi = backend == EncoderBackend::Vaapi;
-		let (visible_width, visible_height) = output_size(first_frame);
+		let (visible_width, visible_height) = match input {
+			VideoInput::Capture(frame) => output_size(frame),
+			VideoInput::Composite { width, height, .. } => (width, height),
+		};
 		let visible_width = visible_width.max(1);
 		let visible_height = visible_height.max(1);
 		let width = align_chroma(visible_width.max(2));
 		let height = align_chroma(visible_height.max(2));
-		let ten_bit = is_ten_bit(first_frame.format.format);
+		let ten_bit =
+			matches!(input, VideoInput::Capture(frame) if is_ten_bit(frame.format.format));
 		let vaapi_format = if ten_bit { Pixel::P010LE } else { Pixel::NV12 };
 		let encoder_format = match (backend, config.encoder, ten_bit) {
 			(EncoderBackend::Vaapi, _, _) => Pixel::VAAPI,
@@ -255,33 +277,59 @@ impl VideoWriter {
 		}
 
 		let backend = if use_vaapi {
-			let open_frames = |encoder: &mut ffmpeg::encoder::video::Video, dmabuf| {
-				VaapiFrames::new(
-					encoder,
+			let frames = match input {
+				VideoInput::Composite {
+					tiles,
+					frames,
+					direct: true,
+					..
+				} => VaapiFrames::direct_composite(
+					&mut encoder,
 					config.vaapi_device.as_deref(),
-					vaapi_format,
 					width,
 					height,
-					visible_width,
-					visible_height,
-					packed_format(first_frame),
-					visible_width,
-					visible_height,
+					tiles,
+					frames,
+				)?,
+				VideoInput::Composite { tiles, frames, .. } => VaapiFrames::composite(
+					&mut encoder,
+					config.vaapi_device.as_deref(),
+					width,
+					height,
 					config.fps,
-					dmabuf,
-				)
-			};
-			let frames = if matches!(&first_frame.data, FrameData::DmaBuf(_))
-				&& first_frame.transform == crate::Transform::Normal
-			{
-				open_frames(&mut encoder, true)
-					.and_then(|frames| {
-						frames.import_dmabuf(first_frame, 0)?;
-						Ok(frames)
-					})
-					.or_else(|_| open_frames(&mut encoder, false))?
-			} else {
-				open_frames(&mut encoder, false)?
+					tiles,
+					frames,
+				)?,
+				VideoInput::Capture(first_frame) => {
+					let open_frames = |encoder: &mut ffmpeg::encoder::video::Video, dmabuf| {
+						VaapiFrames::new(
+							encoder,
+							config.vaapi_device.as_deref(),
+							vaapi_format,
+							width,
+							height,
+							visible_width,
+							visible_height,
+							packed_format(first_frame),
+							visible_width,
+							visible_height,
+							config.fps,
+							dmabuf,
+						)
+					};
+					if matches!(&first_frame.data, FrameData::DmaBuf(_))
+						&& first_frame.transform == crate::Transform::Normal
+					{
+						open_frames(&mut encoder, true)
+							.and_then(|frames| {
+								frames.import_dmabuf(first_frame, 0)?;
+								Ok(frames)
+							})
+							.or_else(|_| open_frames(&mut encoder, false))?
+					} else {
+						open_frames(&mut encoder, false)?
+					}
+				}
 			};
 			ActiveBackend::Vaapi(frames)
 		} else {
@@ -356,6 +404,16 @@ impl VideoWriter {
 				self.encoder.send_frame(&hardware)?;
 			}
 		}
+		self.write_packets()
+	}
+
+	fn write_composite_frame(&mut self, input: &[(Frame, usize)], pts: i64) -> Result<()> {
+		let ActiveBackend::Vaapi(frames) = &mut self.backend else {
+			return Err(anyhow!("GPU composition requires the VAAPI encoder"));
+		};
+		let mut hardware = frames.process_composite(input, pts)?;
+		hardware.set_pts(Some(pts));
+		self.encoder.send_frame(&hardware)?;
 		self.write_packets()
 	}
 
@@ -505,17 +563,8 @@ pub(crate) fn run_composite_encoding_pipeline(
 ) -> Result<()> {
 	let width = region.size.width * max_scale as u32;
 	let height = region.size.height * max_scale as u32;
-	let mut composite = Frame::from_owned(
-		vec![0; width as usize * height as usize * 4],
-		crate::FrameFormat {
-			format: crate::PixelFormat::Abgr8888,
-			width: width as i32,
-			height: height as i32,
-			stride: width as i32 * 4,
-		},
-		crate::Transform::Normal,
-		Duration::ZERO,
-	);
+	let mut composite = None;
+	let mut gpu_frames: Option<Vec<(Frame, usize)>> = None;
 	let mut composite_outputs: Vec<CompositeOutput> = placements
 		.iter()
 		.map(|output| {
@@ -595,6 +644,75 @@ pub(crate) fn run_composite_encoding_pipeline(
 			None
 		};
 		flush_at = None;
+		if writer.is_none() {
+			if pending.iter().any(Option::is_none) {
+				continue;
+			}
+			if pending
+				.iter()
+				.flatten()
+				.all(|(frame, _)| matches!(frame.data, FrameData::DmaBuf(_)))
+				&& recording_config.vaapi_device.is_some()
+			{
+				let initial: Vec<_> = pending.iter().flatten().cloned().collect();
+				let setup = |direct| -> Result<VideoWriter> {
+					let config = RecordingConfig {
+						backend: EncoderBackend::Vaapi,
+						..recording_config.clone()
+					};
+					let mut encoder = VideoWriter::new_with_input(
+						&output_path,
+						VideoInput::Composite {
+							width,
+							height,
+							tiles: &composite_outputs,
+							frames: &initial,
+							direct,
+						},
+						&config,
+					)
+					.context("open VAAPI composite encoder")?;
+					encoder
+						.write_composite_frame(&initial, 0)
+						.context("encode VAAPI composite")?;
+					Ok(encoder)
+				};
+				match setup(true).or_else(|_error| {
+					#[cfg(debug_assertions)]
+					eprintln!("Direct VAAPI composition fallback: {_error:#}");
+					setup(false)
+				}) {
+					Ok(encoder) => {
+						timeline.pts(timestamp);
+						pending.iter_mut().for_each(|frame| *frame = None);
+						gpu_frames = Some(initial);
+						writer = Some(encoder);
+						continue;
+					}
+					Err(_error) => {
+						#[cfg(debug_assertions)]
+						eprintln!("VAAPI composition fallback: {_error:#}");
+					}
+				}
+			}
+			composite = Some(cpu_canvas(width, height));
+		}
+		if let Some(frames) = &mut gpu_frames {
+			for ((current, next), sender) in
+				frames.iter_mut().zip(&mut pending).zip(&return_senders)
+			{
+				if let Some(next) = next.take() {
+					wait_for_composition(&current.0)?;
+					let previous = std::mem::replace(current, next);
+					let _ = sender.send(previous.1);
+				}
+			}
+			if let (Some(writer), Some(pts)) = (&mut writer, pts) {
+				writer.write_composite_frame(frames, pts)?;
+			}
+			continue;
+		}
+
 		for (index, pending_frame) in pending.iter_mut().enumerate() {
 			if let Some((frame, slot)) = pending_frame.take() {
 				let update_result = composite_outputs[index].update(&frame);
@@ -608,6 +726,9 @@ pub(crate) fn run_composite_encoding_pipeline(
 		{
 			continue;
 		}
+		let composite = composite
+			.as_mut()
+			.ok_or_else(|| anyhow!("missing CPU composite"))?;
 		let FrameData::Owned(data) = &mut composite.data else {
 			return Err(anyhow!("composite frame does not own its canvas"));
 		};
@@ -633,18 +754,20 @@ pub(crate) fn run_composite_encoding_pipeline(
 			Some(writer) => writer,
 			None => writer.insert(VideoWriter::new(
 				&output_path,
-				&composite,
+				composite,
 				&recording_config,
 			)?),
 		};
 		if let Some(pts) = pts.or_else(|| timeline.pts(timestamp)) {
-			writer.write_frame(&composite, pts)?;
+			writer.write_frame(composite, pts)?;
 		}
 	}
 
-	for (index, pending_frame) in pending.into_iter().enumerate() {
-		if let Some((_, slot)) = pending_frame {
-			let _ = return_senders[index].send(slot);
+	release_pending(&mut pending, &return_senders);
+	if let Some(frames) = gpu_frames {
+		for ((frame, slot), sender) in frames.into_iter().zip(&return_senders) {
+			wait_for_composition(&frame)?;
+			let _ = sender.send(slot);
 		}
 	}
 	match writer {
@@ -652,6 +775,38 @@ pub(crate) fn run_composite_encoding_pipeline(
 		None => Err(anyhow!(
 			"capture ended before a composite frame was available"
 		)),
+	}
+}
+
+fn cpu_canvas(width: u32, height: u32) -> Frame {
+	Frame::from_owned(
+		vec![0; width as usize * height as usize * 4],
+		crate::FrameFormat {
+			format: crate::PixelFormat::Abgr8888,
+			width: width as i32,
+			height: height as i32,
+			stride: width as i32 * 4,
+		},
+		crate::Transform::Normal,
+		Duration::ZERO,
+	)
+}
+
+fn wait_for_composition(frame: &Frame) -> Result<()> {
+	if let FrameData::DmaBuf(buffer) = &frame.data {
+		buffer.wait_writable()?;
+	}
+	Ok(())
+}
+
+fn release_pending(
+	pending: &mut [Option<(Frame, usize)>],
+	returns: &[crossbeam_channel::Sender<usize>],
+) {
+	for (entry, sender) in pending.iter_mut().zip(returns) {
+		if let Some((_, slot)) = entry.take() {
+			let _ = sender.send(slot);
+		}
 	}
 }
 

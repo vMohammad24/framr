@@ -41,6 +41,31 @@ impl DmaBuf {
 			modifier: self.modifier,
 		})
 	}
+
+	pub(crate) fn wait_writable(&self) -> Result<()> {
+		let plane = self
+			.planes
+			.first()
+			.ok_or_else(|| anyhow!("DMA-BUF has no planes"))?;
+		let mut fence = libc::pollfd {
+			fd: plane.fd.as_raw_fd(),
+			events: libc::POLLOUT,
+			revents: 0,
+		};
+		loop {
+			let result = unsafe { libc::poll(&mut fence, 1, 3000) };
+			if result > 0
+				&& fence.revents & (libc::POLLOUT | libc::POLLERR | libc::POLLNVAL) == libc::POLLOUT
+			{
+				return Ok(());
+			}
+			if result >= 0
+				|| std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+			{
+				return Err(anyhow!("DMA-BUF did not become ready for reuse"));
+			}
+		}
+	}
 }
 
 #[derive(Debug, Clone)]

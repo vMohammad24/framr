@@ -10,15 +10,17 @@ use ffmpeg::format::Pixel;
 use ffmpeg::util::frame::video::Video;
 use ffmpeg_next as ffmpeg;
 
-use crate::{DmaBuf, Frame, FrameData, PixelFormat};
+use super::CompositeOutput;
+use super::converter::packed_format;
+use super::vaapi_vpp::DirectVpp;
+use crate::{DmaBuf, Frame, FrameData, PixelFormat, Transform};
 
 pub(crate) struct VaapiFrames {
 	device: *mut ffmpeg::ffi::AVBufferRef,
 	frames: *mut ffmpeg::ffi::AVBufferRef,
-	drm_device: *mut ffmpeg::ffi::AVBufferRef,
-	drm_frames: *mut ffmpeg::ffi::AVBufferRef,
-	vaapi_source_frames: *mut ffmpeg::ffi::AVBufferRef,
-	dmabuf_input: bool,
+	sources: Vec<DmaBufSource>,
+	background: Option<Video>,
+	direct: Option<DirectVpp>,
 	graph: filter::Graph,
 }
 
@@ -39,7 +41,191 @@ impl VaapiFrames {
 		dmabuf_input: bool,
 	) -> Result<Self> {
 		let device_path = crate::gpu::render_node(device_path)?;
-		let device_path = device_path.as_path();
+		let mut result = Self::allocate(encoder, &device_path, software_format, width, height)?;
+		if dmabuf_input {
+			result.sources.push(DmaBufSource::new(
+				result.device,
+				&device_path,
+				source_format,
+				source_width,
+				source_height,
+			)?);
+		}
+		result.configure_vpp(
+			source_format,
+			source_width,
+			source_height,
+			software_format,
+			width,
+			height,
+			visible_width,
+			visible_height,
+			fps,
+		)?;
+		Ok(result)
+	}
+
+	pub(super) fn direct_composite(
+		encoder: &mut ffmpeg::encoder::video::Video,
+		device: Option<&Path>,
+		width: u32,
+		height: u32,
+		tiles: &[CompositeOutput],
+		inputs: &[(Frame, usize)],
+	) -> Result<Self> {
+		let device = crate::gpu::render_node(device)?;
+		let mut result = Self::allocate(encoder, &device, Pixel::NV12, width, height)?;
+		for (frame, _) in inputs {
+			result.sources.push(DmaBufSource::new(
+				result.device,
+				&device,
+				packed_format(frame),
+				u32::try_from(frame.format.width)?,
+				u32::try_from(frame.format.height)?,
+			)?);
+		}
+		result.direct = Some(DirectVpp::new(result.device, width, height, tiles, inputs)?);
+		Ok(result)
+	}
+
+	pub(super) fn composite(
+		encoder: &mut ffmpeg::encoder::video::Video,
+		device: Option<&Path>,
+		width: u32,
+		height: u32,
+		fps: u32,
+		tiles: &[CompositeOutput],
+		inputs: &[(Frame, usize)],
+	) -> Result<Self> {
+		let device = crate::gpu::render_node(device)?;
+		let mut result = Self::allocate(encoder, &device, Pixel::NV12, width, height)?;
+		let covered_area: u64 = tiles
+			.iter()
+			.map(|tile| u64::from(tile.width) * u64::from(tile.height))
+			.sum();
+		let needs_background = covered_area != u64::from(width) * u64::from(height);
+		let mut layout: Vec<_> = tiles
+			.iter()
+			.map(|tile| format!("{}_{}_{}x{}", tile.x, tile.y, tile.width, tile.height))
+			.collect();
+		if needs_background {
+			layout.insert(0, format!("0_0_{width}x{height}"));
+		}
+		let mut stack = result.hardware_filter(
+			"xstack_vaapi",
+			"stack",
+			&format!("inputs={}:layout={}", layout.len(), layout.join("|")),
+		)?;
+		let buffer =
+			filter::find("buffer").ok_or_else(|| anyhow!("FFmpeg buffer filter is unavailable"))?;
+		if needs_background {
+			let mut background = result.graph.add(
+				&buffer,
+				"background",
+				&format!(
+					"video_size=16x16:pix_fmt=nv12:time_base=1/{fps}:pixel_aspect=1/1:range=full"
+				),
+			)?;
+			let mut upload = result.hardware_filter("hwupload", "upload_background", "")?;
+			background.link(0, &mut upload, 0);
+			upload.link(0, &mut stack, 0);
+			let mut black = Video::new(Pixel::NV12, 16, 16);
+			black.set_color_range(ffmpeg::color::Range::JPEG);
+			black.data_mut(0).fill(0);
+			black.data_mut(1).fill(128);
+			result.background = Some(black);
+		}
+		for (index, (frame, _)) in inputs.iter().enumerate() {
+			let source_width = u32::try_from(frame.format.width)?;
+			let source_height = u32::try_from(frame.format.height)?;
+			let format = packed_format(frame);
+			let format_name = format
+				.descriptor()
+				.ok_or_else(|| anyhow!("unsupported VAAPI source pixel format"))?
+				.name();
+			let source =
+				DmaBufSource::new(result.device, &device, format, source_width, source_height)?;
+			let mut input = result.graph.add(
+				&buffer,
+				&format!("input{index}"),
+				&format!(
+					"video_size={source_width}x{source_height}:pix_fmt={format_name}:time_base=1/{fps}:pixel_aspect=1/1"
+				),
+			)?;
+			source.set_parameters(&mut input, source_width, source_height, fps)?;
+			let mut converted =
+				result.hardware_filter("scale_vaapi", &format!("format{index}"), "format=nv12")?;
+			input.link(0, &mut converted, 0);
+			let mut previous = converted;
+			if let Some(direction) = transpose_direction(frame.transform) {
+				let mut filter = result.hardware_filter(
+					"transpose_vaapi",
+					&format!("rotate{index}"),
+					&format!("dir={direction}"),
+				)?;
+				previous.link(0, &mut filter, 0);
+				previous = filter;
+			}
+			previous.link(
+				0,
+				&mut stack,
+				u32::try_from(index)? + u32::from(needs_background),
+			);
+			result.sources.push(source);
+		}
+		let sink = filter::find("buffersink")
+			.ok_or_else(|| anyhow!("FFmpeg buffersink filter is unavailable"))?;
+		let mut output = result.graph.add(&sink, "out", "")?;
+		stack.link(0, &mut output, 0);
+		result.graph.validate()?;
+		Ok(result)
+	}
+
+	pub(super) fn process_composite(
+		&mut self,
+		frames: &[(Frame, usize)],
+		pts: i64,
+	) -> Result<Video> {
+		if let Some(direct) = &self.direct {
+			let inputs = frames
+				.iter()
+				.zip(&self.sources)
+				.map(|((frame, _), source)| source.import(frame, pts))
+				.collect::<Result<Vec<_>>>()?;
+			return direct.render(self.frames, &inputs);
+		}
+		if let Some(black) = &mut self.background {
+			black.set_pts(Some(pts));
+			self.graph
+				.get("background")
+				.ok_or_else(|| anyhow!("VAAPI composition background disappeared"))?
+				.source()
+				.add(black)?;
+		}
+		for (index, ((frame, _), source)) in frames.iter().zip(&self.sources).enumerate() {
+			let video = source.import(frame, pts)?;
+			self.graph
+				.get(&format!("input{index}"))
+				.ok_or_else(|| anyhow!("VAAPI composition input disappeared"))?
+				.source()
+				.add(&video)?;
+		}
+		self.read_output()
+	}
+
+	fn hardware_filter(&mut self, kind: &str, name: &str, args: &str) -> Result<filter::Context> {
+		let filter =
+			filter::find(kind).ok_or_else(|| anyhow!("FFmpeg {kind} filter is unavailable"))?;
+		self.add_hardware_filter(&filter, name, args)
+	}
+
+	fn allocate(
+		encoder: &mut ffmpeg::encoder::video::Video,
+		device_path: &Path,
+		software_format: Pixel,
+		width: u32,
+		height: u32,
+	) -> Result<Self> {
 		let device_name = CString::new(device_path.as_os_str().as_encoded_bytes())?;
 		let mut device = ptr::null_mut();
 		let create_result = unsafe {
@@ -87,96 +273,14 @@ impl VaapiFrames {
 			ffmpeg::ffi::av_buffer_unref(&mut (*encoder.as_mut_ptr()).hw_frames_ctx);
 			(*encoder.as_mut_ptr()).hw_frames_ctx = ffmpeg::ffi::av_buffer_ref(frames);
 		}
-		let mut result = Self {
+		Ok(Self {
 			device,
 			frames,
-			drm_device: ptr::null_mut(),
-			drm_frames: ptr::null_mut(),
-			vaapi_source_frames: ptr::null_mut(),
-			dmabuf_input,
+			sources: Vec::new(),
+			background: None,
+			direct: None,
 			graph: filter::Graph::new(),
-		};
-		if dmabuf_input {
-			result.configure_dmabuf_import(
-				device_path,
-				source_format,
-				source_width,
-				source_height,
-			)?;
-		}
-		result.configure_vpp(
-			source_format,
-			source_width,
-			source_height,
-			software_format,
-			width,
-			height,
-			visible_width,
-			visible_height,
-			fps,
-		)?;
-		Ok(result)
-	}
-
-	fn configure_dmabuf_import(
-		&mut self,
-		device_path: &Path,
-		source_format: Pixel,
-		width: u32,
-		height: u32,
-	) -> Result<()> {
-		let device_name = CString::new(device_path.as_os_str().as_encoded_bytes())?;
-		let result = unsafe {
-			ffmpeg::ffi::av_hwdevice_ctx_create(
-				&mut self.drm_device,
-				ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_DRM,
-				device_name.as_ptr(),
-				ptr::null_mut(),
-				0,
-			)
-		};
-		if result < 0 {
-			return Err(anyhow!(
-				"failed to create DRM device for DMA-BUF import: {}",
-				ffmpeg::Error::from(result)
-			));
-		}
-		self.drm_frames = unsafe { ffmpeg::ffi::av_hwframe_ctx_alloc(self.drm_device) };
-		if self.drm_frames.is_null() {
-			return Err(anyhow!("failed to allocate DRM frame context"));
-		}
-		unsafe {
-			let context = (*self.drm_frames)
-				.data
-				.cast::<ffmpeg::ffi::AVHWFramesContext>();
-			(*context).format = ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_DRM_PRIME;
-			(*context).sw_format = source_format.into();
-			(*context).width = width as i32;
-			(*context).height = height as i32;
-		}
-		let result = unsafe { ffmpeg::ffi::av_hwframe_ctx_init(self.drm_frames) };
-		if result < 0 {
-			return Err(anyhow!(
-				"failed to initialize DRM frame context: {}",
-				ffmpeg::Error::from(result)
-			));
-		}
-		let result = unsafe {
-			ffmpeg::ffi::av_hwframe_ctx_create_derived(
-				&mut self.vaapi_source_frames,
-				ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_VAAPI,
-				self.device,
-				self.drm_frames,
-				ffmpeg::ffi::AV_HWFRAME_MAP_READ as i32,
-			)
-		};
-		if result < 0 {
-			return Err(anyhow!(
-				"failed to derive VAAPI frames from DMA-BUF: {}",
-				ffmpeg::Error::from(result)
-			));
-		}
-		Ok(())
+		})
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -219,14 +323,8 @@ impl VaapiFrames {
 		let mut input = self.graph.add(&input_filter, "in", &input_args)?;
 		let mut scale = self.add_hardware_filter(&scale_filter, "scale", &scale_args)?;
 		let mut output = self.graph.add(&output_filter, "out", "")?;
-		if self.dmabuf_input {
-			self.set_dmabuf_source_parameters(
-				&mut input,
-				Pixel::VAAPI,
-				source_width,
-				source_height,
-				fps,
-			)?;
+		if let Some(source) = self.sources.first() {
+			source.set_parameters(&mut input, source_width, source_height, fps)?;
 			input.link(0, &mut scale, 0);
 		} else {
 			let mut upload = self.add_hardware_filter(&upload_filter, "upload", "")?;
@@ -244,45 +342,6 @@ impl VaapiFrames {
 			scale.link(0, &mut output, 0);
 		}
 		self.graph.validate()?;
-		Ok(())
-	}
-
-	fn set_dmabuf_source_parameters(
-		&self,
-		input: &mut filter::Context,
-		format: Pixel,
-		width: u32,
-		height: u32,
-		fps: u32,
-	) -> Result<()> {
-		let parameters = unsafe { ffmpeg::ffi::av_buffersrc_parameters_alloc() };
-		if parameters.is_null() {
-			return Err(anyhow!("failed to allocate DMA-BUF filter parameters"));
-		}
-		unsafe {
-			(*parameters).format = ffmpeg::ffi::AVPixelFormat::from(format) as i32;
-			(*parameters).time_base = ffmpeg::ffi::AVRational {
-				num: 1,
-				den: fps as i32,
-			};
-			(*parameters).width = width as i32;
-			(*parameters).height = height as i32;
-			(*parameters).sample_aspect_ratio = ffmpeg::ffi::AVRational { num: 1, den: 1 };
-			(*parameters).frame_rate = ffmpeg::ffi::AVRational {
-				num: fps as i32,
-				den: 1,
-			};
-			(*parameters).hw_frames_ctx = ffmpeg::ffi::av_buffer_ref(self.vaapi_source_frames);
-		}
-		let result =
-			unsafe { ffmpeg::ffi::av_buffersrc_parameters_set(input.as_mut_ptr(), parameters) };
-		unsafe {
-			ffmpeg::ffi::av_buffer_unref(&mut (*parameters).hw_frames_ctx);
-			ffmpeg::ffi::av_free(parameters.cast());
-		}
-		if result < 0 {
-			return Err(ffmpeg::Error::from(result).into());
-		}
 		Ok(())
 	}
 
@@ -321,10 +380,159 @@ impl VaapiFrames {
 	}
 
 	pub(crate) fn uses_dmabuf(&self) -> bool {
-		self.dmabuf_input
+		!self.sources.is_empty()
 	}
 
 	pub(crate) fn import_dmabuf(&self, frame: &Frame, pts: i64) -> Result<Video> {
+		self.sources
+			.first()
+			.ok_or_else(|| anyhow!("VAAPI DMA-BUF source is unavailable"))?
+			.import(frame, pts)
+	}
+
+	pub(crate) fn process(&mut self, source: &Video) -> Result<Video> {
+		self.graph
+			.get("in")
+			.ok_or_else(|| anyhow!("VAAPI input filter disappeared"))?
+			.source()
+			.add(source)?;
+		self.read_output()
+	}
+
+	fn read_output(&mut self) -> Result<Video> {
+		let mut output = Video::empty();
+		self.graph
+			.get("out")
+			.ok_or_else(|| anyhow!("VAAPI output filter disappeared"))?
+			.sink()
+			.frame(&mut output)?;
+		Ok(output)
+	}
+}
+
+impl Drop for VaapiFrames {
+	fn drop(&mut self) {
+		self.direct.take();
+		unsafe {
+			ffmpeg::ffi::av_buffer_unref(&mut self.frames);
+			ffmpeg::ffi::av_buffer_unref(&mut self.device);
+		}
+	}
+}
+
+struct DmaBufSource {
+	drm_device: *mut ffmpeg::ffi::AVBufferRef,
+	drm_frames: *mut ffmpeg::ffi::AVBufferRef,
+	vaapi_source_frames: *mut ffmpeg::ffi::AVBufferRef,
+}
+
+impl DmaBufSource {
+	fn new(
+		device: *mut ffmpeg::ffi::AVBufferRef,
+		device_path: &Path,
+		source_format: Pixel,
+		width: u32,
+		height: u32,
+	) -> Result<Self> {
+		let mut source = Self {
+			drm_device: ptr::null_mut(),
+			drm_frames: ptr::null_mut(),
+			vaapi_source_frames: ptr::null_mut(),
+		};
+		let device_name = CString::new(device_path.as_os_str().as_encoded_bytes())?;
+		let result = unsafe {
+			ffmpeg::ffi::av_hwdevice_ctx_create(
+				&mut source.drm_device,
+				ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_DRM,
+				device_name.as_ptr(),
+				ptr::null_mut(),
+				0,
+			)
+		};
+		if result < 0 {
+			return Err(anyhow!(
+				"failed to create DRM device for DMA-BUF import: {}",
+				ffmpeg::Error::from(result)
+			));
+		}
+		source.drm_frames = unsafe { ffmpeg::ffi::av_hwframe_ctx_alloc(source.drm_device) };
+		if source.drm_frames.is_null() {
+			return Err(anyhow!("failed to allocate DRM frame context"));
+		}
+		unsafe {
+			let context = (*source.drm_frames)
+				.data
+				.cast::<ffmpeg::ffi::AVHWFramesContext>();
+			(*context).format = ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_DRM_PRIME;
+			(*context).sw_format = source_format.into();
+			(*context).width = width as i32;
+			(*context).height = height as i32;
+		}
+		let result = unsafe { ffmpeg::ffi::av_hwframe_ctx_init(source.drm_frames) };
+		if result < 0 {
+			return Err(anyhow!(
+				"failed to initialize DRM frame context: {}",
+				ffmpeg::Error::from(result)
+			));
+		}
+		let result = unsafe {
+			ffmpeg::ffi::av_hwframe_ctx_create_derived(
+				&mut source.vaapi_source_frames,
+				ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_VAAPI,
+				device,
+				source.drm_frames,
+				ffmpeg::ffi::AV_HWFRAME_MAP_READ as i32,
+			)
+		};
+		if result < 0 {
+			return Err(anyhow!(
+				"failed to derive VAAPI frames from DMA-BUF: {}",
+				ffmpeg::Error::from(result)
+			));
+		}
+		Ok(source)
+	}
+
+	fn set_parameters(
+		&self,
+		input: &mut filter::Context,
+		width: u32,
+		height: u32,
+		fps: u32,
+	) -> Result<()> {
+		let parameters = unsafe { ffmpeg::ffi::av_buffersrc_parameters_alloc() };
+		if parameters.is_null() {
+			return Err(anyhow!("failed to allocate DMA-BUF filter parameters"));
+		}
+		unsafe {
+			(*parameters).format = ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_VAAPI as i32;
+			(*parameters).color_range = ffmpeg::ffi::AVColorRange::AVCOL_RANGE_JPEG;
+			(*parameters).time_base = ffmpeg::ffi::AVRational {
+				num: 1,
+				den: fps as i32,
+			};
+			(*parameters).width = width as i32;
+			(*parameters).height = height as i32;
+			(*parameters).sample_aspect_ratio = ffmpeg::ffi::AVRational { num: 1, den: 1 };
+			(*parameters).frame_rate = ffmpeg::ffi::AVRational {
+				num: fps as i32,
+				den: 1,
+			};
+			(*parameters).hw_frames_ctx = ffmpeg::ffi::av_buffer_ref(self.vaapi_source_frames);
+		}
+		let result =
+			unsafe { ffmpeg::ffi::av_buffersrc_parameters_set(input.as_mut_ptr(), parameters) };
+		unsafe {
+			ffmpeg::ffi::av_buffer_unref(&mut (*parameters).hw_frames_ctx);
+			ffmpeg::ffi::av_free(parameters.cast());
+		}
+		if result < 0 {
+			return Err(ffmpeg::Error::from(result).into());
+		}
+		Ok(())
+	}
+
+	fn import(&self, frame: &Frame, pts: i64) -> Result<Video> {
 		let FrameData::DmaBuf(dmabuf) = &frame.data else {
 			return Err(anyhow!("VAAPI DMA-BUF input received a memory frame"));
 		};
@@ -411,35 +619,32 @@ impl VaapiFrames {
 			));
 		}
 		vaapi_frame.set_pts(Some(pts));
+		vaapi_frame.set_color_range(ffmpeg::color::Range::JPEG);
 		Ok(vaapi_frame)
-	}
-
-	pub(crate) fn process(&mut self, source: &Video) -> Result<Video> {
-		self.graph
-			.get("in")
-			.ok_or_else(|| anyhow!("VAAPI input filter disappeared"))?
-			.source()
-			.add(source)?;
-		let mut output = Video::empty();
-		self.graph
-			.get("out")
-			.ok_or_else(|| anyhow!("VAAPI output filter disappeared"))?
-			.sink()
-			.frame(&mut output)?;
-		Ok(output)
 	}
 }
 
-impl Drop for VaapiFrames {
+impl Drop for DmaBufSource {
 	fn drop(&mut self) {
 		unsafe {
 			ffmpeg::ffi::av_buffer_unref(&mut self.vaapi_source_frames);
 			ffmpeg::ffi::av_buffer_unref(&mut self.drm_frames);
 			ffmpeg::ffi::av_buffer_unref(&mut self.drm_device);
-			ffmpeg::ffi::av_buffer_unref(&mut self.frames);
-			ffmpeg::ffi::av_buffer_unref(&mut self.device);
 		}
 	}
+}
+
+fn transpose_direction(transform: Transform) -> Option<&'static str> {
+	Some(match transform {
+		Transform::Normal => return None,
+		Transform::_90 => "clock",
+		Transform::_180 => "reversal",
+		Transform::_270 => "cclock",
+		Transform::Flipped => "hflip",
+		Transform::Flipped90 => "clock_flip",
+		Transform::Flipped180 => "vflip",
+		Transform::Flipped270 => "cclock_flip",
+	})
 }
 
 fn drm_format(format: PixelFormat) -> u32 {

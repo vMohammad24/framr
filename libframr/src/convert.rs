@@ -1,5 +1,9 @@
 use crate::output::PixelFormat;
-use image::ColorType;
+use anyhow::{Result, anyhow};
+use image::{ColorType, RgbaImage};
+
+use crate::Frame;
+use crate::transform::apply_transform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CapturePixelOrder {
@@ -96,4 +100,41 @@ pub fn convert_to_bgra(data: &mut [u8], format: PixelFormat) -> bool {
 			true
 		}
 	}
+}
+
+pub(crate) fn frame_image(frame: Frame, order: CapturePixelOrder) -> Result<RgbaImage> {
+	let height = usize::try_from(frame.format.height)?;
+	let width = usize::try_from(frame.format.width)?;
+	let stride = usize::try_from(frame.format.stride)?;
+	let row_size = width * 4;
+	let mut raw = {
+		let bytes = frame.bytes()?;
+		let bytes = bytes.as_ref();
+		if stride < row_size || bytes.len() < stride * height {
+			return Err(anyhow!("invalid screenshot buffer layout"));
+		}
+		if stride == row_size {
+			bytes[..row_size * height].to_vec()
+		} else {
+			let mut packed = Vec::with_capacity(row_size * height);
+			for row in bytes.chunks_exact(stride).take(height) {
+				packed.extend_from_slice(&row[..row_size]);
+			}
+			packed
+		}
+	};
+	let format = frame.format.format;
+	let transform = frame.transform;
+	drop(frame);
+	match order {
+		CapturePixelOrder::Rgba => {
+			convert_to_rgba(&mut raw, format);
+		}
+		CapturePixelOrder::Bgra => {
+			convert_to_bgra(&mut raw, format);
+		}
+	}
+	let image = RgbaImage::from_raw(width as u32, height as u32, raw)
+		.ok_or_else(|| anyhow!("failed to create image buffer"))?;
+	Ok(apply_transform(image, transform))
 }

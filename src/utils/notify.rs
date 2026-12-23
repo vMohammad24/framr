@@ -7,6 +7,7 @@ use notify_rust::Notification;
 #[derive(Clone, Copy)]
 pub enum NotificationImage<'a> {
 	Rgba(&'a RgbaImage),
+	Rows(&'a libframr::ScreenshotRows),
 	#[cfg(feature = "upload")]
 	Encoded(&'a [u8]),
 }
@@ -50,6 +51,17 @@ pub fn send_notification(
 				n.image_data(icon);
 			}
 		}
+		Some(NotificationImage::Rows(rows)) => {
+			if let Ok(img) = rows.thumbnail(256) {
+				let (width, height) = img.dimensions();
+				if let Ok(icon) =
+					notify_rust::Image::from_rgba(width as i32, height as i32, img.into_raw())
+				{
+					n.image_data(icon);
+				}
+			}
+		}
+
 		#[cfg(feature = "upload")]
 		Some(NotificationImage::Encoded(bytes)) => {
 			if let Ok(img) = image::load_from_memory(bytes) {
