@@ -1,9 +1,12 @@
+mod audio;
 mod converter;
 mod pipewire;
 mod vaapi;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError};
 
 use anyhow::{Context, Result, anyhow};
 use ffmpeg::codec;
@@ -71,6 +74,7 @@ struct VideoWriter {
 	stream_index: usize,
 	encoder_time_base: Rational,
 	stream_time_base: Rational,
+	audio: Vec<audio::Track>,
 }
 
 impl VideoWriter {
@@ -79,7 +83,18 @@ impl VideoWriter {
 			return Err(anyhow!("recording FPS must be greater than zero"));
 		}
 		ffmpeg::init().context("failed to initialize FFmpeg")?;
-		match config.backend {
+		let audio_origin = Instant::now();
+		let sources = [
+			(config.audio.as_deref(), true),
+			(config.mic.as_deref(), false),
+		];
+		let mut captures = Vec::new();
+		for (target, monitor) in sources {
+			if let Some(target) = target {
+				captures.push((audio::Capture::new(target, monitor)?, monitor));
+			}
+		}
+		let mut writer = match config.backend {
 			EncoderBackend::Software => {
 				Self::new_with_backend(path, first_frame, config, EncoderBackend::Software)
 			}
@@ -110,7 +125,23 @@ impl VideoWriter {
 						})
 				}
 			}),
+		}?;
+		for (capture, monitor) in captures {
+			writer.audio.push(audio::Track::new(
+				&mut writer.output,
+				config.container,
+				audio_origin,
+				capture,
+				monitor,
+			)?);
 		}
+		writer.output.write_header()?;
+		writer.stream_time_base = writer
+			.output
+			.stream(writer.stream_index)
+			.ok_or_else(|| anyhow!("FFmpeg output stream disappeared"))?
+			.time_base();
+		Ok(writer)
 	}
 
 	fn new_with_backend(
@@ -250,20 +281,36 @@ impl VideoWriter {
 			set_stream_cropping(&mut stream, height - visible_height, width - visible_width)?;
 			stream.index()
 		};
-		output.write_header()?;
-		let stream_time_base = output
-			.stream(stream_index)
-			.ok_or_else(|| anyhow!("FFmpeg output stream disappeared"))?
-			.time_base();
-
 		Ok(Self {
 			output,
 			encoder,
 			backend,
 			stream_index,
 			encoder_time_base,
-			stream_time_base,
+			stream_time_base: encoder_time_base,
+			audio: Vec::new(),
 		})
+	}
+
+	fn write_audio(&mut self) -> Result<()> {
+		for track in &mut self.audio {
+			track.write(&mut self.output)?;
+		}
+		Ok(())
+	}
+
+	fn recv_frame<T>(&mut self, receiver: &Receiver<T>) -> Result<Option<T>> {
+		if self.audio.is_empty() {
+			return Ok(receiver.recv().ok());
+		}
+		loop {
+			self.write_audio()?;
+			match receiver.recv_timeout(Duration::from_millis(20)) {
+				Ok(frame) => return Ok(Some(frame)),
+				Err(RecvTimeoutError::Disconnected) => return Ok(None),
+				Err(RecvTimeoutError::Timeout) => {}
+			}
+		}
 	}
 
 	fn write_frame(&mut self, frame: &Frame, pts: i64) -> Result<()> {
@@ -308,8 +355,14 @@ impl VideoWriter {
 	}
 
 	fn finish(mut self) -> Result<()> {
+		for track in &mut self.audio {
+			track.stop()?;
+		}
 		self.encoder.send_eof()?;
 		self.write_packets()?;
+		for track in &mut self.audio {
+			track.finish(&mut self.output)?;
+		}
 		self.output.write_trailer()?;
 		Ok(())
 	}
@@ -367,7 +420,7 @@ pub(crate) fn run_single_encoding_pipeline(
 	}
 	let _ = return_sender.send(first_slot);
 
-	while let Ok(message) = frame_receiver.recv() {
+	while let Some(message) = writer.recv_frame(&frame_receiver)? {
 		let (frame, slot) = message.into_frame()?;
 		let result = if let Some(pts) = timeline.pts(frame.timestamp) {
 			writer.write_frame(&frame, pts)
@@ -393,7 +446,7 @@ fn run_frame_encoding_pipeline(
 	if let Some(pts) = timeline.pts(first.timestamp) {
 		writer.write_frame(&first, pts)?;
 	}
-	while let Ok(frame) = frame_receiver.recv() {
+	while let Some(frame) = writer.recv_frame(&frame_receiver)? {
 		if let Some(pts) = timeline.pts(frame.timestamp) {
 			writer.write_frame(&frame, pts)?;
 		}
@@ -427,7 +480,8 @@ pub(crate) fn run_composite_encoding_pipeline(
 		.collect();
 	let mut pending: Vec<Option<(Frame, usize)>> =
 		(0..frame_receivers.len()).map(|_| None).collect();
-	let mut writer = None;
+	let mut writer: Option<VideoWriter> = None;
+	let mut first_pts = None;
 	let mut timeline = TimestampTimeline::new(recording_config.fps);
 	let mut select = crossbeam_channel::Select::new();
 	for receiver in &frame_receivers {
@@ -438,7 +492,10 @@ pub(crate) fn run_composite_encoding_pipeline(
 		if stop.load(std::sync::atomic::Ordering::Acquire) {
 			break;
 		}
-		let operation = match select.select_timeout(Duration::from_millis(100)) {
+		if let Some(writer) = &mut writer {
+			writer.write_audio()?;
+		}
+		let operation = match select.select_timeout(Duration::from_millis(20)) {
 			Ok(operation) => operation,
 			Err(_) => continue,
 		};
@@ -484,7 +541,7 @@ pub(crate) fn run_composite_encoding_pipeline(
 				&recording_config,
 			)?),
 		};
-		writer.write_frame(&composite, pts)?;
+		writer.write_frame(&composite, pts - *first_pts.get_or_insert(pts))?;
 	}
 
 	for (index, pending_frame) in pending.into_iter().enumerate() {

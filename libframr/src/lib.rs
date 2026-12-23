@@ -31,6 +31,10 @@ pub struct RecordingConfig {
 	pub speed: EncoderSpeed,
 	pub backend: EncoderBackend,
 	pub vaapi_device: Option<std::path::PathBuf>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub audio: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mic: Option<String>,
 }
 
 impl Default for RecordingConfig {
@@ -46,6 +50,8 @@ impl Default for RecordingConfig {
 			speed: EncoderSpeed::Ultrafast,
 			backend: EncoderBackend::Auto,
 			vaapi_device: None,
+			audio: None,
+			mic: None,
 		}
 	}
 }

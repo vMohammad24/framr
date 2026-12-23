@@ -92,6 +92,16 @@ impl FramrConnection {
 		)
 	}
 
+	pub fn start_recording_all(
+		&self,
+		include_cursor: bool,
+		output_path: std::path::PathBuf,
+		recording_config: RecordingConfig,
+	) -> Result<RecordingHandle> {
+		self.backend
+			.start_recording_all(include_cursor, output_path, recording_config)
+	}
+
 	pub fn start_recording_region(
 		&self,
 		region: &LogicalRegion,

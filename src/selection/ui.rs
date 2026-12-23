@@ -16,6 +16,7 @@ use wayland_client::{Connection, globals::registry_queue_init};
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use crate::config::SelectionConfig;
+use crate::pidfile::RecordingLock;
 use crate::selection::backend::wayland::{AppState, SurfaceData, prerender_toolbar_icons};
 use crate::selection::graphics;
 use crate::selection::state::{BgraImage, SelectionState, Tool};
@@ -127,6 +128,7 @@ impl SelectionUI {
 	pub fn run(
 		mut self,
 		capture_image: bool,
+		control: Option<&RecordingLock>,
 	) -> Result<Option<(LogicalRegion, Option<RgbaImage>, Vec<Window>)>> {
 		let conn = Connection::connect_to_env()?;
 		let (globals, mut event_queue) = registry_queue_init(&conn)?;
@@ -269,7 +271,21 @@ impl SelectionUI {
 		let mut pixelate_spawned = false;
 
 		while !app.exit {
-			event_queue.blocking_dispatch(&mut app)?;
+			if let Some(control) = control {
+				if control.wait(Some(std::time::Duration::ZERO), None)? {
+					return Ok(None);
+				}
+				event_queue.flush()?;
+				if let Some(read) = event_queue.prepare_read() {
+					if control.wait(None, Some(read.connection_fd()))? {
+						return Ok(None);
+					}
+					read.read()?;
+				}
+				event_queue.dispatch_pending(&mut app)?;
+			} else {
+				event_queue.blocking_dispatch(&mut app)?;
+			}
 
 			if !blur_spawned || !pixelate_spawned {
 				let (active_tool, blur_radius, pixelate_block_size) = {

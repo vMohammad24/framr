@@ -62,13 +62,13 @@ enum Control {
 	Stop,
 }
 
-struct PipeWireBuffer<'a> {
+pub(super) struct PipeWireBuffer<'a> {
 	stream: &'a pw::stream::Stream,
 	raw: NonNull<pw::sys::pw_buffer>,
 }
 
 impl<'a> PipeWireBuffer<'a> {
-	fn dequeue(stream: &'a pw::stream::Stream) -> Option<Self> {
+	pub(super) fn dequeue(stream: &'a pw::stream::Stream) -> Option<Self> {
 		NonNull::new(unsafe { stream.dequeue_raw_buffer() }).map(|raw| Self { stream, raw })
 	}
 
@@ -88,7 +88,7 @@ impl<'a> PipeWireBuffer<'a> {
 		(header.pts >= 0).then(|| Duration::from_nanos(header.pts as u64))
 	}
 
-	fn data(&self) -> Option<(&[u8], spa::sys::spa_chunk)> {
+	pub(super) fn data(&self) -> Option<(&[u8], spa::sys::spa_chunk)> {
 		let buffer = unsafe { self.raw.as_ref().buffer.as_ref() }?;
 		if buffer.n_datas == 0 || buffer.datas.is_null() {
 			return None;

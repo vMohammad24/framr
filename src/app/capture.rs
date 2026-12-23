@@ -78,7 +78,7 @@ pub fn capture(
 				let selection_cfg = cfg.map(|c| c.selection).unwrap_or_default();
 				let ui = selection::SelectionUI::new(selection_cfg, cli.cursor)?;
 				let (r, img, windows) = ui
-					.run(true)?
+					.run(true, None)?
 					.ok_or_else(|| anyhow::anyhow!("Selection cancelled"))?;
 				let img = img.ok_or_else(|| anyhow::anyhow!("Failed to capture image"))?;
 				crate::app::save_last_region(&r);

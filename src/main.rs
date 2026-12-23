@@ -234,7 +234,7 @@ fn run(cli: Cli, cfg: Option<AppConfig>) -> Result<()> {
 			}
 			let path = if let Some(ref bytes) = bytes_opt {
 				use std::io::Write;
-				let mut file = app::output::stage(&path)?;
+				let mut file = app::output::stage(&path, &cli)?;
 				file.write_all(bytes)?;
 				app::output::publish(file, &path, &cli)?
 			} else {

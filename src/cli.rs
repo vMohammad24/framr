@@ -65,6 +65,11 @@ pub struct Cli {
 	#[arg(short, long)]
 	pub record: bool,
 
+	/// Record all monitors
+	#[arg(long, requires = "record", conflicts_with_all = ["screen", "last"])]
+	#[cfg_attr(feature = "annotations", arg(conflicts_with = "area"))]
+	pub all_screens: bool,
+
 	/// Video encoder (h264/x264, av1/rav1, vp9)
 	#[arg(long)]
 	pub encoder: Option<VideoEncoder>,
@@ -80,6 +85,14 @@ pub struct Cli {
 	/// VAAPI render node (for example /dev/dri/renderD128)
 	#[arg(long)]
 	pub vaapi_device: Option<PathBuf>,
+
+	/// Record system audio (optionally select a PipeWire output node by name)
+	#[arg(long, requires = "record", num_args = 0..=1, default_missing_value = "")]
+	pub audio: Option<String>,
+
+	/// Record a microphone (optionally select a PipeWire input node by name)
+	#[arg(long, requires = "record", num_args = 0..=1, default_missing_value = "")]
+	pub mic: Option<String>,
 
 	/// Recording bitrate in kbps
 	#[arg(long)]

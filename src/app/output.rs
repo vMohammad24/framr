@@ -29,7 +29,17 @@ pub fn media_format<T: FromStr + Copy + PartialEq>(
 	Ok(explicit.unwrap_or(default))
 }
 
-pub fn stage(destination: &Path) -> Result<NamedTempFile> {
+pub fn stage(destination: &Path, cli: &Cli) -> Result<NamedTempFile> {
+	if cli.filename.is_some() && !cli.overwrite {
+		match std::fs::symlink_metadata(destination) {
+			Ok(_) => return Err(already_exists(destination)),
+			Err(err) if err.kind() == ErrorKind::NotFound => {}
+			Err(err) => {
+				return Err(err)
+					.with_context(|| format!("Failed to check {}", destination.display()));
+			}
+		}
+	}
 	let parent = destination
 		.parent()
 		.filter(|parent| !parent.as_os_str().is_empty())
@@ -58,10 +68,7 @@ pub fn publish(mut file: NamedTempFile, destination: &Path, cli: &Cli) -> Result
 			Ok(_) => return Ok(path),
 			Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
 				if cli.filename.is_some() {
-					bail!(
-						"{} already exists (use --overwrite to replace it)",
-						path.display()
-					);
+					return Err(already_exists(&path));
 				}
 				file = err.file;
 				let mut name = OsString::from(stem);
@@ -74,8 +81,16 @@ pub fn publish(mut file: NamedTempFile, destination: &Path, cli: &Cli) -> Result
 				path.set_file_name(name);
 			}
 			Err(err) => {
-				return Err(err.error).with_context(|| format!("Failed to save {}", path.display()));
+				return Err(err.error)
+					.with_context(|| format!("Failed to save {}", path.display()));
 			}
 		}
 	}
+}
+
+fn already_exists(path: &Path) -> anyhow::Error {
+	anyhow!(
+		"{} already exists (use --overwrite to replace it)",
+		path.display()
+	)
 }

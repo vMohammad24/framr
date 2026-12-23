@@ -43,10 +43,16 @@ framr -s 0                  # shoot monitor 0
 framr -r                    # record a region (run again to stop)
 framr -s 0 -r               # record monitor 0
 framr -s 0 -r --duration 10 # record monitor 0 for 10 seconds
-framr --delay 3 -o -        # wait 3 seconds, write the PNG to stdout
+framr -r --all-screens       # record all monitors
+framr -r -s 0 --audio --mic  # record system audio and microphone on separate tracks
+framr --delay 3 --format png -o - # wait 3 seconds, write PNG to stdout
 framr -a -u                 # select, then upload with your default uploader
 framr config                # interactive setup wizard
 ```
+
+Use `--filename` with an extension to select the image format or video container. `--format` and `--container` take an explicit format and must agree with any filename extension. FramR adds a numeric suffix when a generated name already exists. Use `--overwrite` to replace an existing file.
+
+`--audio` and `--mic` use the default PipeWire output and input. Pass a node name, such as `--mic <node-name>`, to select a device. Run `wpctl status -n` to list node names.
 
 ## Installation
 
