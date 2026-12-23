@@ -469,10 +469,25 @@ pub(crate) fn run_composite_encoding_pipeline(
 ) -> Result<()> {
 	let width = region.size.width * max_scale as u32;
 	let height = region.size.height * max_scale as u32;
+	let mut composite = Frame::from_owned(
+		vec![0; width as usize * height as usize * 4],
+		crate::FrameFormat {
+			format: crate::PixelFormat::Abgr8888,
+			width: width as i32,
+			height: height as i32,
+			stride: width as i32 * 4,
+		},
+		crate::Transform::Normal,
+		Duration::ZERO,
+	);
 	let mut composite_outputs: Vec<CompositeOutput> = intersecting_outputs
 		.iter()
 		.map(|output| {
 			CompositeOutput::new(
+				(i64::from(output.logical_position.x) - i64::from(region.position.x))
+					* i64::from(max_scale),
+				(i64::from(output.logical_position.y) - i64::from(region.position.y))
+					* i64::from(max_scale),
 				output.logical_size.width * max_scale as u32,
 				output.logical_size.height * max_scale as u32,
 			)
@@ -520,19 +535,31 @@ pub(crate) fn run_composite_encoding_pipeline(
 		}
 		if composite_outputs
 			.iter()
-			.any(|output| output.image.is_none())
+			.any(|output| output.video.is_none())
 		{
 			continue;
 		}
-		let composite = composite_frame(
-			&composite_outputs,
-			&intersecting_outputs,
-			region,
-			max_scale,
-			width,
-			height,
-			timestamp,
-		)?;
+		let FrameData::Owned(data) = &mut composite.data else {
+			return Err(anyhow!("composite frame does not own its canvas"));
+		};
+		let canvas = std::sync::Arc::get_mut(data)
+			.ok_or_else(|| anyhow!("composite frame canvas is still in use"))?;
+		for index in 0..composite_outputs.len() {
+			let (previous, current) = composite_outputs.split_at_mut(index);
+			let output = &mut current[0];
+			if output.dirty
+				|| previous
+					.iter()
+					.any(|other| other.dirty && output.overlaps(other))
+			{
+				output.blit(canvas, width, height)?;
+				output.dirty = true;
+			}
+		}
+		for output in &mut composite_outputs {
+			output.dirty = false;
+		}
+		composite.timestamp = timestamp;
 		let writer = match &mut writer {
 			Some(writer) => writer,
 			None => writer.insert(VideoWriter::new(
@@ -559,71 +586,61 @@ pub(crate) fn run_composite_encoding_pipeline(
 
 struct CompositeOutput {
 	converter: FrameConverter,
-	image: Option<image::RgbaImage>,
+	video: Option<ffmpeg::frame::Video>,
+	x: i64,
+	y: i64,
 	width: u32,
 	height: u32,
+	dirty: bool,
 }
 
 impl CompositeOutput {
-	fn new(width: u32, height: u32) -> Self {
+	fn new(x: i64, y: i64, width: u32, height: u32) -> Self {
 		Self {
 			converter: FrameConverter::new(width, height, Pixel::RGBA),
-			image: None,
+			video: None,
+			x,
+			y,
 			width,
 			height,
+			dirty: false,
 		}
 	}
 
 	fn update(&mut self, frame: &Frame) -> Result<()> {
-		let video = self.converter.convert(frame)?;
-		let image = self
-			.image
-			.get_or_insert_with(|| image::RgbaImage::new(self.width, self.height));
-		let row_size = self.width as usize * 4;
-		let stride = video.stride(0);
-		if stride == row_size {
-			let total = row_size * self.height as usize;
-			image.as_mut()[..total].copy_from_slice(&video.data(0)[..total]);
-		} else {
-			for row in 0..self.height as usize {
-				let source_start = row * stride;
-				let destination_start = row * row_size;
-				image.as_mut()[destination_start..destination_start + row_size]
-					.copy_from_slice(&video.data(0)[source_start..source_start + row_size]);
-			}
+		self.video = Some(self.converter.convert(frame)?);
+		self.dirty = true;
+		Ok(())
+	}
+
+	fn overlaps(&self, other: &Self) -> bool {
+		self.x < other.x + i64::from(other.width)
+			&& other.x < self.x + i64::from(self.width)
+			&& self.y < other.y + i64::from(other.height)
+			&& other.y < self.y + i64::from(self.height)
+	}
+
+	fn blit(&self, canvas: &mut [u8], width: u32, height: u32) -> Result<()> {
+		let video = self
+			.video
+			.as_ref()
+			.ok_or_else(|| anyhow!("missing composite frame"))?;
+		let x = self.x.max(0);
+		let y = self.y.max(0);
+		let right = (self.x + i64::from(self.width)).min(i64::from(width));
+		let bottom = (self.y + i64::from(self.height)).min(i64::from(height));
+		if right <= x || bottom <= y {
+			return Ok(());
+		}
+		let row_bytes = (right - x) as usize * 4;
+		let source_stride = video.stride(0);
+		let dest_stride = width as usize * 4;
+		let data = video.data(0);
+		for row in y..bottom {
+			let source = (row - self.y) as usize * source_stride + (x - self.x) as usize * 4;
+			let dest = row as usize * dest_stride + x as usize * 4;
+			canvas[dest..dest + row_bytes].copy_from_slice(&data[source..source + row_bytes]);
 		}
 		Ok(())
 	}
-}
-
-fn composite_frame(
-	frames: &[CompositeOutput],
-	outputs: &[OutputInfo],
-	region: LogicalRegion,
-	max_scale: i32,
-	width: u32,
-	height: u32,
-	timestamp: Duration,
-) -> Result<Frame> {
-	let mut composite = image::RgbaImage::new(width, height);
-	for (frame, output) in frames.iter().zip(outputs) {
-		let rgba = frame
-			.image
-			.as_ref()
-			.ok_or_else(|| anyhow!("missing composite frame"))?;
-		let x = (output.logical_position.x - region.position.x) as i64 * i64::from(max_scale);
-		let y = (output.logical_position.y - region.position.y) as i64 * i64::from(max_scale);
-		image::imageops::replace(&mut composite, rgba, x, y);
-	}
-	Ok(Frame::from_owned(
-		composite.into_raw(),
-		crate::FrameFormat {
-			format: crate::PixelFormat::Abgr8888,
-			width: width as i32,
-			height: height as i32,
-			stride: width as i32 * 4,
-		},
-		crate::Transform::Normal,
-		timestamp,
-	))
 }
