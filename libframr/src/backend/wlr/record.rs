@@ -1,9 +1,15 @@
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use image::{ImageBuffer, Rgba, RgbaImage};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
+use rustix::pipe::{PipeFlags, pipe_with};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::wl_shm::WlShm;
+use wayland_client::{EventQueue, backend::WaylandError};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 
@@ -174,12 +180,7 @@ impl CaptureBackend for WlrBackend {
 		let frame_interval = Duration::from_secs(1)
 			.checked_div(recording_config.fps)
 			.ok_or_else(|| anyhow::anyhow!("recording FPS must be greater than zero"))?;
-		let (stop_sender, stop_receiver) = crossbeam_channel::bounded(1);
-		let (capture_wake, capture_stop) = crossbeam_channel::bounded(0);
-		std::thread::spawn(move || {
-			let _ = stop_receiver.recv();
-			drop(capture_wake);
-		});
+		let (stop_sender, capture_stop) = recording_stop()?;
 		let (frame_sender, frame_receiver) = crossbeam_channel::bounded::<FrameMessage>(3);
 		let (return_sender, return_receiver) = crossbeam_channel::bounded::<usize>(3);
 
@@ -286,15 +287,7 @@ impl CaptureBackend for WlrBackend {
 		let frame_interval = Duration::from_secs(1)
 			.checked_div(recording_config.fps)
 			.ok_or_else(|| anyhow::anyhow!("recording FPS must be greater than zero"))?;
-		let (stop_sender, stop_receiver) = crossbeam_channel::bounded(1);
-		let (capture_wake, capture_stop) = crossbeam_channel::bounded(0);
-		let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-		let stop_for_signal = stop.clone();
-		std::thread::spawn(move || {
-			let _ = stop_receiver.recv();
-			stop_for_signal.store(true, std::sync::atomic::Ordering::Release);
-			drop(capture_wake);
-		});
+		let (stop_sender, capture_stop) = recording_stop()?;
 		let frame_senders: Vec<_> = (0..num_outputs)
 			.map(|_| crossbeam_channel::bounded::<FrameMessage>(3))
 			.collect();
@@ -347,7 +340,6 @@ impl CaptureBackend for WlrBackend {
 				placements,
 				frame_receivers,
 				return_senders,
-				stop,
 				recording_config,
 			)
 		});
@@ -481,7 +473,7 @@ impl WlrBackend {
 		output_info: &OutputInfo,
 		region: Option<LogicalRegion>,
 		include_cursor: bool,
-		capture_stop: crossbeam_channel::Receiver<()>,
+		capture_stop: Arc<OwnedFd>,
 		frame_sender: crossbeam_channel::Sender<FrameMessage>,
 		return_receiver: crossbeam_channel::Receiver<usize>,
 		dmabuf_device: Option<std::path::PathBuf>,
@@ -512,13 +504,11 @@ impl WlrBackend {
 		let mut dmabuf_modifiers = Vec::new();
 		let mut pool_format: Option<FrameFormat> = None;
 		let mut next_capture = Instant::now();
+		let mut captured = false;
 
 		loop {
-			let wait = next_capture.saturating_duration_since(Instant::now());
-			if !matches!(
-				capture_stop.recv_timeout(wait),
-				Err(crossbeam_channel::RecvTimeoutError::Timeout)
-			) {
+			let stopping = capture_stopped(&capture_stop, next_capture)?;
+			if stopping && !captured {
 				break;
 			}
 			next_capture = (next_capture + frame_interval).max(Instant::now());
@@ -643,19 +633,35 @@ impl WlrBackend {
 				}
 			};
 
-			if use_dma {
+			let buffer: &wayland_client::protocol::wl_buffer::WlBuffer = if use_dma {
 				let pool = dmabuf_pool
 					.as_ref()
 					.ok_or_else(|| anyhow::anyhow!("DMA-BUF pool unavailable"))?;
-				frame.copy(&pool.slots[buffer_idx].buffer);
+				&pool.slots[buffer_idx].buffer
 			} else {
 				let slot = &mut shm_pool.slots[buffer_idx];
 				slot.in_use = true;
-				frame.copy(&slot.buffer);
-			}
+				&slot.buffer
+			};
 
-			while state.frame_state == FrameState::Pending {
-				event_queue.blocking_dispatch(&mut state)?;
+			if captured && !stopping {
+				frame.copy_with_damage(buffer);
+				if !wait_for_damage(&mut event_queue, &mut state, &capture_stop)? {
+					drop(frame);
+					if use_dma {
+						if let Some(pool) = &mut dmabuf_pool {
+							pool.slots[buffer_idx].in_use = false;
+						}
+					} else {
+						shm_pool.slots[buffer_idx].in_use = false;
+					}
+					continue;
+				}
+			} else {
+				frame.copy(buffer);
+				while state.frame_state == FrameState::Pending {
+					event_queue.blocking_dispatch(&mut state)?;
+				}
 			}
 
 			if state.frame_state == FrameState::Failed {
@@ -690,12 +696,68 @@ impl WlrBackend {
 					frame: captured_frame,
 					slot: buffer_idx,
 				})
-				.is_err()
+				.is_err() || stopping
 			{
 				break;
 			}
+			captured = true;
 		}
 
 		Ok(())
+	}
+}
+
+fn recording_stop() -> Result<(crossbeam_channel::Sender<()>, Arc<OwnedFd>)> {
+	let (stop_sender, stop_receiver) = crossbeam_channel::bounded(1);
+	let (capture_stop, wake) = pipe_with(PipeFlags::CLOEXEC)?;
+	std::thread::spawn(move || {
+		let _ = stop_receiver.recv();
+		drop(wake);
+	});
+	Ok((stop_sender, Arc::new(capture_stop)))
+}
+
+fn capture_stopped(stop: &OwnedFd, deadline: Instant) -> Result<bool> {
+	let mut fds = [PollFd::new(stop, PollFlags::IN)];
+	loop {
+		let timeout = Timespec::try_from(deadline.saturating_duration_since(Instant::now()))?;
+		match poll(&mut fds, Some(&timeout)) {
+			Ok(ready) => return Ok(ready != 0),
+			Err(Errno::INTR) => {}
+			Err(err) => return Err(err.into()),
+		}
+	}
+}
+
+fn wait_for_damage(
+	event_queue: &mut EventQueue<CaptureState>,
+	state: &mut CaptureState,
+	stop: &OwnedFd,
+) -> Result<bool> {
+	loop {
+		event_queue.dispatch_pending(state)?;
+		if state.frame_state != FrameState::Pending {
+			return Ok(true);
+		}
+		event_queue.flush()?;
+		if let Some(guard) = event_queue.prepare_read() {
+			let mut fds = [
+				PollFd::new(stop, PollFlags::IN),
+				PollFd::from_borrowed_fd(guard.connection_fd(), PollFlags::IN),
+			];
+			match poll(&mut fds, None) {
+				Ok(_) => {}
+				Err(Errno::INTR) => continue,
+				Err(err) => return Err(err.into()),
+			}
+			if !fds[0].revents().is_empty() {
+				return Ok(false);
+			}
+			match guard.read() {
+				Ok(_) => {}
+				Err(WaylandError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+				Err(err) => return Err(err.into()),
+			}
+		}
 	}
 }

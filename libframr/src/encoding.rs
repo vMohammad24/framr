@@ -464,7 +464,6 @@ pub(crate) fn run_composite_encoding_pipeline(
 	placements: Vec<LogicalRegion>,
 	frame_receivers: Vec<crossbeam_channel::Receiver<FrameMessage>>,
 	return_senders: Vec<crossbeam_channel::Sender<usize>>,
-	stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	recording_config: RecordingConfig,
 ) -> Result<()> {
 	let width = region.size.width * max_scale as u32;
@@ -496,17 +495,14 @@ pub(crate) fn run_composite_encoding_pipeline(
 	let mut pending: Vec<Option<(Frame, usize)>> =
 		(0..frame_receivers.len()).map(|_| None).collect();
 	let mut writer: Option<VideoWriter> = None;
-	let mut first_pts = None;
 	let mut timeline = TimestampTimeline::new(recording_config.fps);
 	let mut select = crossbeam_channel::Select::new();
 	for receiver in &frame_receivers {
 		select.recv(receiver);
 	}
 
-	loop {
-		if stop.load(std::sync::atomic::Ordering::Acquire) {
-			break;
-		}
+	let mut active = frame_receivers.len();
+	while active != 0 {
 		if let Some(writer) = &mut writer {
 			writer.write_audio()?;
 		}
@@ -516,15 +512,22 @@ pub(crate) fn run_composite_encoding_pipeline(
 		};
 		let index = operation.index();
 		let Ok(message) = operation.recv(&frame_receivers[index]) else {
-			break;
+			select.remove(index);
+			active -= 1;
+			continue;
 		};
 		let (frame, slot) = message.into_frame()?;
 		let timestamp = frame.timestamp;
 		if let Some((_, previous_slot)) = pending[index].replace((frame, slot)) {
 			let _ = return_senders[index].send(previous_slot);
 		}
-		let Some(pts) = timeline.pts(timestamp) else {
-			continue;
+		let pts = if writer.is_some() {
+			let Some(pts) = timeline.pts(timestamp) else {
+				continue;
+			};
+			Some(pts)
+		} else {
+			None
 		};
 		for (index, pending_frame) in pending.iter_mut().enumerate() {
 			if let Some((frame, slot)) = pending_frame.take() {
@@ -568,7 +571,9 @@ pub(crate) fn run_composite_encoding_pipeline(
 				&recording_config,
 			)?),
 		};
-		writer.write_frame(&composite, pts - *first_pts.get_or_insert(pts))?;
+		if let Some(pts) = pts.or_else(|| timeline.pts(timestamp)) {
+			writer.write_frame(&composite, pts)?;
+		}
 	}
 
 	for (index, pending_frame) in pending.into_iter().enumerate() {
