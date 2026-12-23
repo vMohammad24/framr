@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use libframr::{EncoderSpeed, H264Tune, VideoEncoder};
+use libframr::{EncoderSpeed, H264Tune, OutputImageFormat, VideoEncoder};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -48,6 +48,14 @@ pub struct Cli {
 	/// Filename (e.g. "screenshot_%Y-%m-%d.png")
 	#[arg(long)]
 	pub filename: Option<String>,
+
+	/// Screenshot format (png, jpeg, webp)
+	#[arg(long, conflicts_with = "record")]
+	pub format: Option<OutputImageFormat>,
+
+	/// Replace an existing output file
+	#[arg(long)]
+	pub overwrite: bool,
 
 	/// Include cursor in capture
 	#[arg(long)]

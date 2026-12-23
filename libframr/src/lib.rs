@@ -75,6 +75,13 @@ pub enum ContainerFormat {
 }
 
 impl ContainerFormat {
+	pub(crate) fn muxer(self) -> &'static str {
+		match self {
+			Self::Matroska => "matroska",
+			other => other.as_str(),
+		}
+	}
+
 	pub fn as_str(&self) -> &'static str {
 		match self {
 			Self::Mp4 => "mp4",

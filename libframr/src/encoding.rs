@@ -168,7 +168,7 @@ impl VideoWriter {
 		};
 		let codec = ffmpeg::encoder::find_by_name(codec_name)
 			.ok_or_else(|| anyhow!("FFmpeg encoder {codec_name} is unavailable"))?;
-		let mut output = ffmpeg::format::output(path)
+		let mut output = ffmpeg::format::output_as(path, config.container.muxer())
 			.with_context(|| format!("failed to create output {}", path.display()))?;
 		let global_header = output
 			.format()

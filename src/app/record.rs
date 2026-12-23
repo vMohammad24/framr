@@ -3,6 +3,7 @@ use libframr::{FramrConnection, RecordingConfig};
 use std::path::PathBuf;
 
 use crate::app::capture::resolve_output;
+use crate::app::output;
 use crate::cli::Cli;
 use crate::config::{AppConfig, NotificationKind};
 use crate::pidfile;
@@ -50,7 +51,13 @@ pub fn record(
 	}
 
 	let conn = FramrConnection::new()?;
-	let recording_config = get_recording_config(cli, cfg);
+	let mut recording_config = get_recording_config(cli, cfg);
+	recording_config.container = output::media_format(
+		cli,
+		cli.container,
+		recording_config.container,
+		"--container",
+	)?;
 	if recording_config.container == libframr::ContainerFormat::WebM
 		&& !matches!(
 			recording_config.encoder,
@@ -60,22 +67,21 @@ pub fn record(
 	}
 
 	let ext = recording_config.container.as_str();
-	let filename = resolve_output(cli, &format!("recording_%Y-%m-%d_%H-%M-%S.{}", ext), ext)
-		.to_string_lossy()
-		.to_string();
-
-	let path = if is_upload_action && cli.output.is_none() {
-		std::env::temp_dir().join(&filename)
-	} else {
-		let p = match &cli.output {
-			Some(dir) => dir.join(&filename),
-			None => PathBuf::from(&filename),
-		};
-		if let Some(parent) = p.parent() {
-			std::fs::create_dir_all(parent)?;
-		}
-		p
+	let filename = resolve_output(cli, &format!("recording_%Y-%m-%d_%H-%M-%S.{ext}"), ext)?;
+	let upload_only = is_upload_action && cli.output.is_none();
+	let destination = match &cli.output {
+		Some(dir) => dir.join(&filename),
+		None => filename.clone(),
 	};
+	let file = if upload_only {
+		tempfile::Builder::new()
+			.prefix("framr-")
+			.suffix(&format!(".{ext}"))
+			.tempfile()?
+	} else {
+		output::stage(&destination)?
+	};
+	let path = file.path().to_path_buf();
 
 	let handle = if let Some(screen_num) = cli.screen {
 		let output = conn.get_output(screen_num)?;
@@ -104,10 +110,13 @@ pub fn record(
 		handle
 	};
 
-	println!("Recording to {}... Press Ctrl+C to stop.", path.display());
+	println!(
+		"Recording to {}... Press Ctrl+C to stop.",
+		destination.display()
+	);
 	let _ = crate::utils::notify::send_notification(
 		"Recording Started",
-		&format!("Recording to {}", filename),
+		&format!("Recording to {}", destination.display()),
 		None,
 		cli.silent || cfg.is_some_and(|cfg| cfg.notification_is_silent(NotificationKind::Video)),
 	);
@@ -145,5 +154,13 @@ pub fn record(
 		.join()
 		.map_err(|_| anyhow::anyhow!("Pipeline thread panicked"))??;
 
-	Ok(Some((path, filename)))
+	let (path, name) = if upload_only {
+		let (_, path) = file.keep()?;
+		(path, filename)
+	} else {
+		let path = output::publish(file, &destination, cli)?;
+		let name = PathBuf::from(path.file_name().unwrap_or(filename.as_os_str()));
+		(path, name)
+	};
+	Ok(Some((path, name.to_string_lossy().into_owned())))
 }

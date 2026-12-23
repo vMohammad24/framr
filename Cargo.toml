@@ -40,6 +40,7 @@ dialoguer = "0.12"
 infer = { version = "0.22", optional = true }
 shellexpand = { version = "3", optional = true }
 dirs = "7"
+tempfile = "3"
 base64 = { version = "0.23", optional = true }
 notify-rust = { version = "4", features = ["d", "images_no_default_features"], default-features = false }
 ctrlc = "3"

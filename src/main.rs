@@ -232,12 +232,14 @@ fn run(cli: Cli, cfg: Option<AppConfig>) -> Result<()> {
 				}
 				return Ok(());
 			}
-			if let Some(parent) = path.parent() {
-				std::fs::create_dir_all(parent)?;
-			}
-			if is_image && let Some(ref bytes) = bytes_opt {
-				std::fs::write(&path, bytes)?;
-			}
+			let path = if let Some(ref bytes) = bytes_opt {
+				use std::io::Write;
+				let mut file = app::output::stage(&path)?;
+				file.write_all(bytes)?;
+				app::output::publish(file, &path, &cli)?
+			} else {
+				path
+			};
 
 			println!("{}", path.display());
 

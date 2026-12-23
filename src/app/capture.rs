@@ -1,6 +1,7 @@
 use anyhow::Result;
 use image::RgbaImage;
 use libframr::{FramrConnection, LogicalRegion, OutputImageFormat};
+use std::fmt::Write as _;
 use std::io::Cursor;
 use std::path::PathBuf;
 
@@ -14,15 +15,17 @@ use crate::selection::window::{Window, get_window_at_pos, get_windows};
 #[cfg(not(feature = "annotations"))]
 pub struct Window;
 
-pub fn resolve_output(cli: &Cli, default_pattern: &str, default_ext: &str) -> PathBuf {
+pub fn resolve_output(cli: &Cli, default_pattern: &str, default_ext: &str) -> Result<PathBuf> {
 	let pattern = cli.filename.as_deref().unwrap_or(default_pattern);
-	let filename = chrono::Local::now().format(pattern).to_string();
+	let mut filename = String::new();
+	write!(filename, "{}", chrono::Local::now().format(pattern))
+		.map_err(|_| anyhow::anyhow!("Invalid filename pattern: {pattern}"))?;
 
 	let mut path = PathBuf::from(filename);
 	if path.extension().is_none() {
 		path.set_extension(default_ext);
 	}
-	path
+	Ok(path)
 }
 
 pub fn capture(
@@ -39,7 +42,12 @@ pub fn capture(
 		std::thread::sleep(std::time::Duration::from_secs(secs));
 	}
 
-	let image_format = cfg.and_then(|c| c.image_format).unwrap_or_default();
+	let image_format = crate::app::output::media_format(
+		cli,
+		cli.format,
+		cfg.and_then(|c| c.image_format).unwrap_or_default(),
+		"--format",
+	)?;
 
 	#[cfg(feature = "annotations")]
 	let (area, area_method) = (cli.area, Some(DefaultCaptureMethod::Area));
@@ -171,7 +179,7 @@ pub fn get_capture_path(
 	} else {
 		format!("screenshot_%Y-%m-%d_%H-%M-%S.{}", ext)
 	};
-	let filename = resolve_output(cli, &default, ext)
+	let filename = resolve_output(cli, &default, ext)?
 		.to_string_lossy()
 		.to_string();
 	#[cfg(feature = "annotations")]

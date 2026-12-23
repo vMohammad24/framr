@@ -839,6 +839,7 @@ dependencies = [
  "smithay-client-toolkit",
  "strum",
  "swayipc",
+ "tempfile",
  "ureq",
  "wayland-client",
  "wayland-protocols",

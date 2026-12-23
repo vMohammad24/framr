@@ -5,6 +5,7 @@ use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 
 pub mod capture;
+pub mod output;
 pub mod record;
 
 #[cfg(feature = "upload")]
@@ -67,7 +68,7 @@ pub fn handle_upload(
 		} else {
 			let ext = info.map(|m| m.extension()).unwrap_or("bin");
 			let pattern = format!("upload_%Y-%m-%d_%H-%M-%S.{}", ext);
-			resolve_output(cli, &pattern, ext)
+			resolve_output(cli, &pattern, ext)?
 				.to_string_lossy()
 				.into_owned()
 		};
