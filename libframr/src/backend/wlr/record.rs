@@ -505,6 +505,7 @@ impl WlrBackend {
 		let mut pool_format: Option<FrameFormat> = None;
 		let mut next_capture = Instant::now();
 		let mut captured = false;
+		let mut region_transform = None;
 
 		loop {
 			let stopping = capture_stopped(&capture_stop, next_capture)?;
@@ -530,18 +531,25 @@ impl WlrBackend {
 				}
 			}
 
-			let is_region = region.is_some();
+			let detect_region_transform = region.is_some()
+				&& output_info.transform != crate::Transform::Normal
+				&& region_transform.is_none();
+			let capture_region = if detect_region_transform {
+				None
+			} else {
+				region
+			};
 			let mut state = CaptureState {
 				output_transform: output_info.transform,
 				hardware_size: (
 					output_info.physical_size.width as i32,
 					output_info.physical_size.height as i32,
 				),
-				is_region,
+				is_region: capture_region.is_some(),
 				dmabuf_modifiers: std::mem::take(&mut dmabuf_modifiers),
 				..Default::default()
 			};
-			let frame = WlFrameGuard(if let Some(region) = region {
+			let frame = WlFrameGuard(if let Some(region) = capture_region {
 				let local_x = region.position.x - output_info.logical_position.x;
 				let local_y = region.position.y - output_info.logical_position.y;
 				screencopy_mgr.capture_output_region(
@@ -563,6 +571,12 @@ impl WlrBackend {
 			}
 
 			dmabuf_modifiers = std::mem::take(&mut state.dmabuf_modifiers);
+			if detect_region_transform {
+				region_transform = Some(state.transform);
+				next_capture = Instant::now();
+				continue;
+			}
+			let transform = region_transform.unwrap_or(state.transform);
 			let dmabuf_format = state.dmabuf_formats.iter().find(|format| {
 				dmabuf_modifiers.iter().any(|(fourcc, modifier)| {
 					drm_fourcc::DrmFourcc::try_from(*fourcc)
@@ -682,7 +696,7 @@ impl WlrBackend {
 					.slots[buffer_idx];
 				Frame {
 					format: slot.format,
-					transform: state.transform,
+					transform,
 					timestamp: std::time::Duration::from_nanos(pts),
 					data: FrameData::DmaBuf(slot.data.clone()),
 				}
@@ -691,7 +705,7 @@ impl WlrBackend {
 				Frame::from_shm(
 					slot.mmap.clone(),
 					frame_format,
-					state.transform,
+					transform,
 					std::time::Duration::from_nanos(pts),
 				)
 			};
