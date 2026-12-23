@@ -240,6 +240,9 @@ impl SelectionUI {
 			app.surfaces.push(SurfaceData {
 				output: info.clone(),
 				cached_toolbar_icons,
+				dimmed_background: None,
+				rendered_overlay: None,
+				damage: cairo::Region::create(),
 				cached_blurred_bg: None,
 				cached_pixelated_bg: None,
 				_layer: layer,
