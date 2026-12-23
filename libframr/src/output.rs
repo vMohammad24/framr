@@ -66,6 +66,24 @@ impl LogicalRegion {
 			size: Size { width, height },
 		}
 	}
+
+	pub(crate) fn intersection(&self, other: &Self) -> Option<Self> {
+		let x = self.position.x.max(other.position.x);
+		let y = self.position.y.max(other.position.y);
+		let right = (i64::from(self.position.x) + i64::from(self.size.width))
+			.min(i64::from(other.position.x) + i64::from(other.size.width));
+		let bottom = (i64::from(self.position.y) + i64::from(self.size.height))
+			.min(i64::from(other.position.y) + i64::from(other.size.height));
+
+		(right > i64::from(x) && bottom > i64::from(y)).then(|| {
+			Self::new(
+				x,
+				y,
+				(right - i64::from(x)) as u32,
+				(bottom - i64::from(y)) as u32,
+			)
+		})
+	}
 }
 
 #[derive(Debug, Clone)]

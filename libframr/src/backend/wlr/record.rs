@@ -254,8 +254,15 @@ impl CaptureBackend for WlrBackend {
 
 		let intersecting: Vec<_> = outputs
 			.iter()
-			.filter(|o| o.intersects(&region))
-			.cloned()
+			.filter_map(|output| {
+				let full = LogicalRegion {
+					position: output.logical_position,
+					size: output.logical_size,
+				};
+				let intersection = full.intersection(&region)?;
+				let capture_region = (intersection != full).then_some(intersection);
+				Some((output, intersection, capture_region))
+			})
 			.collect();
 
 		if intersecting.is_empty() {
@@ -264,7 +271,7 @@ impl CaptureBackend for WlrBackend {
 
 		let max_scale = intersecting
 			.iter()
-			.map(|o| o.scale.max(1))
+			.map(|(output, _, _)| output.scale.max(1))
 			.max()
 			.unwrap_or(1);
 
@@ -286,7 +293,7 @@ impl CaptureBackend for WlrBackend {
 			.map(|_| crossbeam_channel::bounded::<usize>(3))
 			.unzip();
 
-		for (output_idx, output) in intersecting.iter().enumerate() {
+		for (output_idx, &(output, _, capture_region)) in intersecting.iter().enumerate() {
 			let conn = conn.clone();
 			let wl_outputs = wl_outputs.clone();
 			let stop = stop.clone();
@@ -302,7 +309,7 @@ impl CaptureBackend for WlrBackend {
 					&conn,
 					&wl_output,
 					&output_info,
-					None,
+					capture_region,
 					include_cursor,
 					stop,
 					frame_sender,
@@ -317,12 +324,16 @@ impl CaptureBackend for WlrBackend {
 			});
 		}
 
+		let placements = intersecting
+			.into_iter()
+			.map(|(_, intersection, _)| intersection)
+			.collect();
 		let pipeline_thread = std::thread::spawn(move || -> Result<()> {
 			crate::encoding::run_composite_encoding_pipeline(
 				output_path,
 				region,
 				max_scale,
-				intersecting,
+				placements,
 				frame_receivers,
 				return_senders,
 				stop,

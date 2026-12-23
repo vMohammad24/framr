@@ -14,9 +14,7 @@ use ffmpeg::format::Pixel;
 use ffmpeg::{Dictionary, Packet, Rational};
 use ffmpeg_next as ffmpeg;
 
-use crate::{
-	EncoderBackend, Frame, FrameData, LogicalRegion, OutputInfo, RecordingConfig, VideoEncoder,
-};
+use crate::{EncoderBackend, Frame, FrameData, LogicalRegion, RecordingConfig, VideoEncoder};
 use converter::{FrameConverter, is_ten_bit, output_size, packed_format, packed_frame};
 use vaapi::VaapiFrames;
 
@@ -461,7 +459,7 @@ pub(crate) fn run_composite_encoding_pipeline(
 	output_path: PathBuf,
 	region: LogicalRegion,
 	max_scale: i32,
-	intersecting_outputs: Vec<OutputInfo>,
+	placements: Vec<LogicalRegion>,
 	frame_receivers: Vec<crossbeam_channel::Receiver<FrameMessage>>,
 	return_senders: Vec<crossbeam_channel::Sender<usize>>,
 	stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -480,16 +478,16 @@ pub(crate) fn run_composite_encoding_pipeline(
 		crate::Transform::Normal,
 		Duration::ZERO,
 	);
-	let mut composite_outputs: Vec<CompositeOutput> = intersecting_outputs
+	let mut composite_outputs: Vec<CompositeOutput> = placements
 		.iter()
 		.map(|output| {
 			CompositeOutput::new(
-				(i64::from(output.logical_position.x) - i64::from(region.position.x))
+				(i64::from(output.position.x) - i64::from(region.position.x))
 					* i64::from(max_scale),
-				(i64::from(output.logical_position.y) - i64::from(region.position.y))
+				(i64::from(output.position.y) - i64::from(region.position.y))
 					* i64::from(max_scale),
-				output.logical_size.width * max_scale as u32,
-				output.logical_size.height * max_scale as u32,
+				output.size.width * max_scale as u32,
+				output.size.height * max_scale as u32,
 			)
 		})
 		.collect();
