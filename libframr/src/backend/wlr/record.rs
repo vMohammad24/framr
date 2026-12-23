@@ -511,7 +511,11 @@ impl WlrBackend {
 			if stopping && !captured {
 				break;
 			}
-			next_capture = (next_capture + frame_interval).max(Instant::now());
+			next_capture += frame_interval;
+			let now = Instant::now();
+			if next_capture <= now {
+				next_capture = now + frame_interval;
+			}
 
 			while let Ok(idx) = return_receiver.try_recv() {
 				if use_dmabuf == Some(true) {
