@@ -2,6 +2,7 @@ use std::ffi::CString;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::ptr;
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use ffmpeg::filter;
@@ -9,7 +10,7 @@ use ffmpeg::format::Pixel;
 use ffmpeg::util::frame::video::Video;
 use ffmpeg_next as ffmpeg;
 
-use crate::{Frame, FrameData, PixelFormat};
+use crate::{DmaBuf, Frame, FrameData, PixelFormat};
 
 pub(crate) struct VaapiFrames {
 	device: *mut ffmpeg::ffi::AVBufferRef,
@@ -83,6 +84,7 @@ impl VaapiFrames {
 			));
 		}
 		unsafe {
+			ffmpeg::ffi::av_buffer_unref(&mut (*encoder.as_mut_ptr()).hw_frames_ctx);
 			(*encoder.as_mut_ptr()).hw_frames_ctx = ffmpeg::ffi::av_buffer_ref(frames);
 		}
 		let mut result = Self {
@@ -364,17 +366,18 @@ impl VaapiFrames {
 				(*descriptor).layers[0].planes[index].pitch = plane.stride as isize;
 			}
 		}
+		let owner = Arc::into_raw(dmabuf.clone()).cast_mut();
 		let buffer = unsafe {
 			ffmpeg::ffi::av_buffer_create(
 				descriptor.cast(),
 				std::mem::size_of::<ffmpeg::ffi::AVDRMFrameDescriptor>(),
-				Some(ffmpeg::ffi::av_buffer_default_free),
-				ptr::null_mut(),
+				Some(free_drm_frame),
+				owner.cast(),
 				0,
 			)
 		};
 		if buffer.is_null() {
-			unsafe { ffmpeg::ffi::av_free(descriptor.cast()) };
+			unsafe { free_drm_frame(owner.cast(), descriptor.cast()) };
 			return Err(anyhow!("failed to reference DRM frame descriptor"));
 		}
 		let mut drm_frame = Video::empty();
@@ -448,5 +451,12 @@ fn drm_format(format: PixelFormat) -> u32 {
 		PixelFormat::Xbgr8888 => DrmFourcc::Xbgr8888 as u32,
 		PixelFormat::Abgr2101010 => DrmFourcc::Abgr2101010 as u32,
 		PixelFormat::Xbgr2101010 => DrmFourcc::Xbgr2101010 as u32,
+	}
+}
+
+unsafe extern "C" fn free_drm_frame(owner: *mut libc::c_void, descriptor: *mut u8) {
+	unsafe {
+		ffmpeg::ffi::av_free(descriptor.cast());
+		drop(Arc::from_raw(owner.cast::<DmaBuf>()));
 	}
 }

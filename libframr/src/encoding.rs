@@ -255,21 +255,34 @@ impl VideoWriter {
 		}
 
 		let backend = if use_vaapi {
-			let frames = VaapiFrames::new(
-				&mut encoder,
-				config.vaapi_device.as_deref(),
-				vaapi_format,
-				width,
-				height,
-				visible_width,
-				visible_height,
-				packed_format(first_frame),
-				visible_width,
-				visible_height,
-				config.fps,
-				matches!(&first_frame.data, FrameData::DmaBuf(_))
-					&& first_frame.transform == crate::Transform::Normal,
-			)?;
+			let open_frames = |encoder: &mut ffmpeg::encoder::video::Video, dmabuf| {
+				VaapiFrames::new(
+					encoder,
+					config.vaapi_device.as_deref(),
+					vaapi_format,
+					width,
+					height,
+					visible_width,
+					visible_height,
+					packed_format(first_frame),
+					visible_width,
+					visible_height,
+					config.fps,
+					dmabuf,
+				)
+			};
+			let frames = if matches!(&first_frame.data, FrameData::DmaBuf(_))
+				&& first_frame.transform == crate::Transform::Normal
+			{
+				open_frames(&mut encoder, true)
+					.and_then(|frames| {
+						frames.import_dmabuf(first_frame, 0)?;
+						Ok(frames)
+					})
+					.or_else(|_| open_frames(&mut encoder, false))?
+			} else {
+				open_frames(&mut encoder, false)?
+			};
 			ActiveBackend::Vaapi(frames)
 		} else {
 			ActiveBackend::Software(FrameConverter::new_padded(
@@ -344,6 +357,18 @@ impl VideoWriter {
 			}
 		}
 		self.write_packets()
+	}
+
+	fn write_pipewire_frame(
+		&mut self,
+		capture: &mut pipewire::CapturedFrame,
+		pts: i64,
+	) -> Result<()> {
+		let result = self.write_frame(&capture.frame, pts);
+		if matches!(&self.backend, ActiveBackend::Vaapi(frames) if frames.uses_dmabuf()) {
+			capture.wait_for_gpu()?;
+		}
+		result
 	}
 
 	fn write_packets(&mut self) -> Result<()> {
@@ -446,20 +471,21 @@ pub(crate) fn run_single_encoding_pipeline(
 
 fn run_frame_encoding_pipeline(
 	output_path: PathBuf,
-	frame_receiver: crossbeam_channel::Receiver<Frame>,
+	frame_receiver: crossbeam_channel::Receiver<pipewire::CapturedFrame>,
 	recording_config: RecordingConfig,
 ) -> Result<()> {
-	let first = frame_receiver
+	let mut first = frame_receiver
 		.recv()
 		.map_err(|_| anyhow!("capture ended before the first frame"))?;
-	let mut writer = VideoWriter::new(&output_path, &first, &recording_config)?;
+	let mut writer = VideoWriter::new(&output_path, &first.frame, &recording_config)?;
 	let mut timeline = TimestampTimeline::new(recording_config.fps);
-	if let Some(pts) = timeline.pts(first.timestamp) {
-		writer.write_frame(&first, pts)?;
+	if let Some(pts) = timeline.pts(first.frame.timestamp) {
+		writer.write_pipewire_frame(&mut first, pts)?;
 	}
-	while let Some(frame) = writer.recv_frame(&frame_receiver)? {
-		if let Some(pts) = timeline.pts(frame.timestamp) {
-			writer.write_frame(&frame, pts)?;
+	drop(first);
+	while let Some(mut frame) = writer.recv_frame(&frame_receiver)? {
+		if let Some(pts) = timeline.pts(frame.frame.timestamp) {
+			writer.write_pipewire_frame(&mut frame, pts)?;
 		}
 	}
 	writer.finish()
