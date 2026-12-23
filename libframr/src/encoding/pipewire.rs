@@ -44,7 +44,9 @@ impl CapturedFrame {
 				break result;
 			}
 		};
-		if result > 0 && fence.revents & libc::POLLOUT != 0 {
+		if result > 0
+			&& fence.revents & (libc::POLLOUT | libc::POLLERR | libc::POLLNVAL) == libc::POLLOUT
+		{
 			return Ok(());
 		}
 		self.release.take();
@@ -316,10 +318,12 @@ pub(crate) fn run_pipewire_encoding_pipeline(
 					spa::param::format::FormatProperties::VideoModifier.as_raw()
 				))
 			});
-			if modifier.is_some_and(|prop| prop.flags().contains(PodPropFlags::DONT_FIXATE)) {
+			if modifier.is_some_and(|prop| {
+				data.tried_shm || prop.flags().contains(PodPropFlags::DONT_FIXATE)
+			}) {
 				return;
 			}
-			data.dmabuf = dmabuf_enabled && modifier.is_some() && !data.tried_shm;
+			data.dmabuf = dmabuf_enabled && modifier.is_some();
 			if dmabuf_enabled && let Err(error) = update_buffer_type(stream, data.dmabuf) {
 				if let Ok(mut stored) = error_for_params.lock() {
 					*stored = Some(error.to_string());
@@ -333,7 +337,7 @@ pub(crate) fn run_pipewire_encoding_pipeline(
 			let Some(buffer) = PipeWireBuffer::dequeue(stream) else {
 				return;
 			};
-			if buffer.corrupted() {
+			if buffer.corrupted() || (state.tried_shm && state.dmabuf) {
 				return;
 			}
 			let size = state.format.size();
