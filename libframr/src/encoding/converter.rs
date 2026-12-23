@@ -69,7 +69,7 @@ fn copy_packed_frame(frame: &Frame, destination: &mut Video) -> Result<()> {
 	Ok(())
 }
 
-fn transformed_packed(frame: &Frame, width: u32, height: u32) -> Result<Video> {
+fn transform_packed(frame: &Frame, video: &mut Video) -> Result<()> {
 	let bytes = frame.bytes()?;
 	let bytes = bytes.as_ref();
 	let source_width = usize::try_from(frame.format.width)?;
@@ -85,10 +85,9 @@ fn transformed_packed(frame: &Frame, width: u32, height: u32) -> Result<Video> {
 	if source_stride < source_row_size || bytes.len() < required {
 		return Err(anyhow!("invalid source frame layout"));
 	}
-	let mut video = Video::new(ffmpeg_pixel_format(frame.format.format), width, height);
 	let destination_stride = video.stride(0);
-	let destination_width = width as usize;
-	let destination_height = height as usize;
+	let destination_width = video.width() as usize;
+	let destination_height = video.height() as usize;
 	let destination = video.data_mut(0);
 
 	const TILE: usize = 32;
@@ -122,9 +121,10 @@ fn transformed_packed(frame: &Frame, width: u32, height: u32) -> Result<Video> {
 			}
 			for source_y in 0..source_height {
 				let destination_y = source_height - 1 - source_y;
-				let src_row = &bytes[source_y * source_stride..source_y * source_stride + source_row_size];
-				let dst_row = &mut destination
-					[destination_y * destination_stride..destination_y * destination_stride + source_row_size];
+				let src_row =
+					&bytes[source_y * source_stride..source_y * source_stride + source_row_size];
+				let dst_row = &mut destination[destination_y * destination_stride
+					..destination_y * destination_stride + source_row_size];
 				for (src_px, dst_px) in src_row
 					.chunks_exact(4)
 					.zip(dst_row.chunks_exact_mut(4).rev())
@@ -138,9 +138,10 @@ fn transformed_packed(frame: &Frame, width: u32, height: u32) -> Result<Video> {
 				return Err(anyhow!("invalid transformed frame dimensions"));
 			}
 			for source_y in 0..source_height {
-				let src_row = &bytes[source_y * source_stride..source_y * source_stride + source_row_size];
-				let dst_row = &mut destination
-					[source_y * destination_stride..source_y * destination_stride + source_row_size];
+				let src_row =
+					&bytes[source_y * source_stride..source_y * source_stride + source_row_size];
+				let dst_row = &mut destination[source_y * destination_stride
+					..source_y * destination_stride + source_row_size];
 				for (src_px, dst_px) in src_row
 					.chunks_exact(4)
 					.zip(dst_row.chunks_exact_mut(4).rev())
@@ -234,22 +235,18 @@ fn transformed_packed(frame: &Frame, width: u32, height: u32) -> Result<Video> {
 			}
 		}
 	}
-	Ok(video)
+	Ok(())
 }
 
 pub(crate) fn packed_frame(frame: &Frame) -> Result<Video> {
 	let (width, height) = output_size(frame);
+	let mut source = Video::new(ffmpeg_pixel_format(frame.format.format), width, height);
 	if frame.transform == Transform::Normal {
-		let mut source = Video::new(
-			ffmpeg_pixel_format(frame.format.format),
-			frame.format.width as u32,
-			frame.format.height as u32,
-		);
 		copy_packed_frame(frame, &mut source)?;
-		Ok(source)
 	} else {
-		transformed_packed(frame, width, height)
+		transform_packed(frame, &mut source)?;
 	}
+	Ok(source)
 }
 
 pub(crate) struct FrameConverter {
@@ -260,6 +257,8 @@ pub(crate) struct FrameConverter {
 	target: Pixel,
 	source: Option<(Pixel, u32, u32)>,
 	scaler: Option<Context>,
+	rotation_scratch: Option<Video>,
+	output_pool: Vec<Video>,
 }
 
 impl FrameConverter {
@@ -282,11 +281,25 @@ impl FrameConverter {
 			target,
 			source: None,
 			scaler: None,
+			rotation_scratch: None,
+			output_pool: Vec::new(),
 		}
 	}
 
-	fn prepare_output_frame(&self) -> Result<Video> {
-		let mut converted = Video::new(self.target, self.frame_width, self.frame_height);
+	pub(crate) fn recycle(&mut self, frame: Video) {
+		if self.output_pool.len() < 4 {
+			self.output_pool.push(frame);
+		}
+	}
+
+	fn prepare_output_frame(&mut self) -> Result<Video> {
+		let mut converted = if let Some(index) = self.output_pool.iter().position(|frame| unsafe {
+			ffmpeg::ffi::av_frame_is_writable(frame.as_ptr() as *mut _) == 1
+		}) {
+			self.output_pool.swap_remove(index)
+		} else {
+			Video::new(self.target, self.frame_width, self.frame_height)
+		};
 		if self.width != self.frame_width || self.height != self.frame_height {
 			let linesizes: [isize; 4] = std::array::from_fn(|index| unsafe {
 				(*converted.as_ptr()).linesize[index] as isize
@@ -383,13 +396,13 @@ impl FrameConverter {
 		}
 
 		let (out_w, out_h) = output_size(frame);
-		let source = transformed_packed(frame, out_w, out_h)?;
-		let source_config = (source.format(), source.width(), source.height());
+		let source_format = ffmpeg_pixel_format(frame.format.format);
+		let source_config = (source_format, out_w, out_h);
 		if self.source != Some(source_config) {
 			self.scaler = Some(Context::get(
-				source.format(),
-				source.width(),
-				source.height(),
+				source_format,
+				out_w,
+				out_h,
 				self.target,
 				self.width,
 				self.height,
@@ -398,11 +411,18 @@ impl FrameConverter {
 			self.source = Some(source_config);
 		}
 		let mut converted = self.prepare_output_frame()?;
+		let scratch = self
+			.rotation_scratch
+			.get_or_insert_with(|| Video::new(source_format, out_w, out_h));
+		if (scratch.format(), scratch.width(), scratch.height()) != source_config {
+			*scratch = Video::new(source_format, out_w, out_h);
+		}
+		transform_packed(frame, scratch)?;
 		let result = self
 			.scaler
 			.as_mut()
 			.ok_or_else(|| anyhow!("FFmpeg scaler is unavailable"))?
-			.run(&source, &mut converted);
+			.run(scratch, &mut converted);
 		unsafe {
 			(*converted.as_mut_ptr()).width = self.frame_width as i32;
 			(*converted.as_mut_ptr()).height = self.frame_height as i32;

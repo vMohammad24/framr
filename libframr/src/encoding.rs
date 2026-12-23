@@ -316,7 +316,9 @@ impl VideoWriter {
 			ActiveBackend::Software(converter) => {
 				let mut converted = converter.convert(frame)?;
 				converted.set_pts(Some(pts));
-				self.encoder.send_frame(&converted)?;
+				let result = self.encoder.send_frame(&converted);
+				converter.recycle(converted);
+				result?;
 			}
 			ActiveBackend::Vaapi(frames) => {
 				let source = if frames.uses_dmabuf() {
@@ -606,6 +608,9 @@ impl CompositeOutput {
 	}
 
 	fn update(&mut self, frame: &Frame) -> Result<()> {
+		if let Some(previous) = self.video.take() {
+			self.converter.recycle(previous);
+		}
 		self.video = Some(self.converter.convert(frame)?);
 		self.dirty = true;
 		Ok(())
