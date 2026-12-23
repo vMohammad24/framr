@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::OsString;
 use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use tempfile::NamedTempFile;
@@ -47,6 +48,7 @@ pub fn stage(destination: &Path, cli: &Cli) -> Result<NamedTempFile> {
 	std::fs::create_dir_all(parent)?;
 	tempfile::Builder::new()
 		.prefix(".framr-")
+		.permissions(std::fs::Permissions::from_mode(0o666))
 		.tempfile_in(parent)
 		.with_context(|| format!("Failed to stage {}", destination.display()))
 }
