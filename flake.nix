@@ -22,6 +22,13 @@
       system: let
         pkgs = import nixpkgs {inherit system;};
         craneLib = crane.mkLib pkgs;
+        platform = pkgs.stdenv.hostPlatform;
+        packRelocations =
+          platform.isLinux
+          && platform.isx86_64
+          && platform.libc == "glibc"
+          && pkgs.lib.versionAtLeast pkgs.stdenv.cc.libc.version "2.36"
+          && pkgs.lib.versionAtLeast pkgs.stdenv.cc.bintools.bintools.version "2.38";
 
         cargoSrc = pkgs.lib.cleanSourceWith {
           src = ./.;
@@ -61,6 +68,7 @@
         framr = craneLib.buildPackage (commonArgs
           // {
             inherit cargoArtifacts;
+            cargoExtraArgs = "--locked --all-features";
 
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
@@ -83,6 +91,10 @@
             '';
 
             meta.mainProgram = "framr";
+          }
+          // pkgs.lib.optionalAttrs packRelocations {
+            cargoBuildCommand = "cargoWithProfile rustc";
+            cargoBuildExtraArgs = "--bin framr -- -C link-arg=-Wl,-z,pack-relative-relocs";
           });
       in {
         packages.default = framr;

@@ -8,8 +8,8 @@ url="https://github.com/vMohammad24/framr"
 license=('AGPL3')
 conflicts=("$pkgname-bin")
 options=('!lto')
-depends=('wayland' 'libxkbcommon' 'dbus' 'cairo' 'libxcursor' 'alsa-lib' 'ffmpeg' 'pipewire' 'libdrm' 'libva' 'mesa')
-makedepends=('cargo' 'pkgconf' 'clang')
+depends=('glibc>=2.36' 'wayland' 'libxkbcommon' 'dbus' 'cairo' 'libxcursor' 'alsa-lib' 'ffmpeg' 'pipewire' 'libdrm' 'libva' 'mesa')
+makedepends=('cargo' 'pkgconf' 'clang' 'binutils>=2.38')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('sha256-aR1pBF6g0FusZiottTcpPln6bnnCdOSlYAt/yWKOhus=')
 
@@ -21,7 +21,7 @@ prepare() {
 build() {
     cd "$srcdir/$pkgname-$pkgver"
     export CARGO_TARGET_DIR=target
-    cargo build --frozen --release --all-features
+    cargo rustc --frozen --release --all-features --bin framr -- -C link-arg=-Wl,-z,pack-relative-relocs
 }
 
 package() {

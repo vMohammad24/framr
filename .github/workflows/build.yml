@@ -26,7 +26,7 @@ jobs:
           key: "archlinux"
 
       - name: Build Framr
-        run: cargo build --release --locked
+        run: cargo rustc --release --locked --all-features --bin framr -- -C link-arg=-Wl,-z,pack-relative-relocs
 
       - name: Package Binary
         run: |
@@ -61,7 +61,7 @@ jobs:
           key: "debian"
 
       - name: Build Framr
-        run: cargo build --release --locked
+        run: cargo rustc --release --locked --all-features --bin framr -- -C link-arg=-Wl,-z,pack-relative-relocs
 
       - name: Generate shell completions and man pages
         run: |

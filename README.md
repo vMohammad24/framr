@@ -156,6 +156,8 @@ cargo build --release --no-default-features --features annotations
 
 Linux x86_64 binaries, `.deb` and `.rpm` packages on the [Releases](https://github.com/vMohammad24/framr/releases) page.
 
+The release packages enable all features and use packed relocations, which require glibc 2.36 or newer. A regular Cargo build leaves relocation packing to the toolchain defaults.
+
 ### Dependencies
 
 Building or running the raw binary needs: `wayland`, `libxkbcommon`, `cairo`, `pango`, `dbus`, `libxcursor`, FFmpeg, PipeWire, ALSA, GBM, and DRM. Package manager installs pull these in automatically.
