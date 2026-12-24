@@ -6,8 +6,8 @@ use cairo::{
 use libframr::OutputInfo;
 use pangocairo::functions::{create_layout, show_layout};
 use smithay_client_toolkit::{
-	delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
-	delegate_registry, delegate_seat, delegate_shm,
+	compositor::FrameCallbackData,
+	delegate_registry,
 	output::{OutputHandler, OutputState},
 	registry::{ProvidesRegistryState, RegistryHandler, RegistryState},
 	seat::{
@@ -591,7 +591,7 @@ impl AppState {
 
 		surface_data
 			.wl_surface
-			.frame(qh, surface_data.wl_surface.clone());
+			.frame(qh, FrameCallbackData(surface_data.wl_surface.clone()));
 
 		surface_data.wl_surface.commit();
 		surface_data.waiting_for_frame = true;
@@ -985,13 +985,7 @@ impl ProvidesRegistryState for AppState {
 }
 
 delegate_registry!(AppState);
-delegate_compositor!(AppState);
-delegate_shm!(AppState);
-delegate_output!(AppState);
-delegate_layer!(AppState);
-delegate_seat!(AppState);
-delegate_pointer!(AppState);
-delegate_keyboard!(AppState);
+smithay_client_toolkit::delegate_dispatch2!(AppState);
 wayland_client::delegate_noop!(AppState: ignore WpViewporter);
 wayland_client::delegate_noop!(AppState: ignore WpViewport);
 

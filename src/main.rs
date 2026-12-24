@@ -26,6 +26,10 @@ use crate::utils::clipboard::{copy_file_uri, copy_to_clipboard};
 use crate::utils::notify::{NotificationImage, send_notification};
 
 fn main() -> std::process::ExitCode {
+	#[cfg(feature = "upload")]
+	#[expect(deprecated, reason = "Keep the TLS provider used before ureq 3.6")]
+	let _ = rustls::crypto::ring::default_provider().install_default();
+
 	let cli = Cli::parse();
 	let cfg = config::load_config().ok();
 	let silent = cli.silent
