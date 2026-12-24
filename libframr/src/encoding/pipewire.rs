@@ -209,6 +209,25 @@ pub(crate) fn run_pipewire_encoding_pipeline(
 	let mainloop = pw::main_loop::MainLoopRc::new(None)?;
 	let context = pw::context::ContextRc::new(&mainloop, None)?;
 	let core = context.connect_rc(None)?;
+	let registry = core.get_registry()?;
+	let stream_error = std::sync::Arc::new(std::sync::Mutex::new(None));
+	let error_for_registry = stream_error.clone();
+	let loop_for_registry = mainloop.downgrade();
+	// PipeWire can leave the capture stream paused after the source node disappears.
+	let _registry_listener = registry
+		.add_listener_local()
+		.global_remove(move |id| {
+			if id != node_id {
+				return;
+			}
+			if let Ok(mut error) = error_for_registry.lock() {
+				*error = Some("PipeWire video source disconnected".to_owned());
+			}
+			if let Some(mainloop) = loop_for_registry.upgrade() {
+				mainloop.quit();
+			}
+		})
+		.register();
 	let dmabuf_enabled = matches!(
 		recording_config.backend,
 		EncoderBackend::Auto | EncoderBackend::Vaapi
@@ -240,7 +259,6 @@ pub(crate) fn run_pipewire_encoding_pipeline(
 			*pw::keys::MEDIA_ROLE => "Screen",
 		},
 	)?;
-	let stream_error = std::sync::Arc::new(std::sync::Mutex::new(None));
 	let error_for_callback = stream_error.clone();
 	let loop_for_state = mainloop.downgrade();
 	let loop_for_params = mainloop.downgrade();
@@ -473,8 +491,6 @@ pub(crate) fn run_pipewire_encoding_pipeline(
 		.map_err(|_| anyhow!("FFmpeg encoder thread panicked"))?;
 	drop(returned_buffers);
 	drop(stream);
-	drop(core);
-	drop(context);
 	if let Some(error) = stream_error.lock().ok().and_then(|mut error| error.take()) {
 		if encoder_result.is_err() {
 			return encoder_result.context(format!("PipeWire stream failed: {error}"));
