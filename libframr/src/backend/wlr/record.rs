@@ -140,10 +140,9 @@ impl CaptureBackend for WlrBackend {
 				enable_dmabuf,
 				frame_interval,
 			);
-			if let Err(error) = &result {
-				let _ = error_sender.send(FrameMessage::Error(format!("{error:#}")));
+			if let Err(error) = result {
+				let _ = error_sender.send(FrameMessage::Error(error));
 			}
-			result
 		});
 
 		let pipeline_thread = std::thread::spawn(move || -> Result<()> {
@@ -261,10 +260,9 @@ impl CaptureBackend for WlrBackend {
 					enable_dmabuf,
 					frame_interval,
 				);
-				if let Err(error) = &result {
-					let _ = error_sender.send(FrameMessage::Error(format!("{error:#}")));
+				if let Err(error) = result {
+					let _ = error_sender.send(FrameMessage::Error(error));
 				}
-				result
 			});
 		}
 
@@ -504,8 +502,11 @@ impl WlrBackend {
 				screencopy_mgr.capture_output(cursor_val, wl_output, &qh, ())
 			});
 
-			while !state.buffer_done {
+			while !state.buffer_done && state.frame_state == FrameState::Pending {
 				event_queue.blocking_dispatch(&mut state)?;
+			}
+			if state.frame_state == FrameState::Failed {
+				return Err(FramrError::FrameCaptureFailed.into());
 			}
 
 			dmabuf_modifiers = std::mem::take(&mut state.dmabuf_modifiers);

@@ -149,8 +149,18 @@ impl ScreenshotRows {
 	}
 
 	pub fn release_resident_pages(&self) {
+		self.release_pages(true);
+	}
+
+	pub fn release_progress_pages(&self) {
+		self.release_pages(false);
+	}
+
+	fn release_pages(&self, include_rotated: bool) {
 		for layer in &self.layers {
-			if let FrameData::SharedMemory(mapping) = &layer.frame.data {
+			if (include_rotated || !layer.frame.transform.swaps_axes())
+				&& let FrameData::SharedMemory(mapping) = &layer.frame.data
+			{
 				unsafe {
 					let _ = mapping.unchecked_advise(memmap2::UncheckedAdvice::DontNeed);
 				}
@@ -176,8 +186,9 @@ impl ScreenshotRows {
 					.0
 					.copy_from_slice(&row[sx..sx + 4]);
 			}
-			self.release_resident_pages();
+			self.release_progress_pages();
 		}
+		self.release_resident_pages();
 		Ok(result)
 	}
 }

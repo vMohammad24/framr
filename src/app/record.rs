@@ -157,7 +157,7 @@ pub fn record(
 				break;
 			}
 			if handle.pipeline_thread.is_finished() {
-				println!("\nRecording stopped unexpectedly.");
+				println!("\nRecording ended.");
 				break;
 			}
 		}

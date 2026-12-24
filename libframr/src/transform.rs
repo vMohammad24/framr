@@ -28,10 +28,14 @@ pub fn apply_transform(
 
 impl Transform {
 	pub(crate) fn oriented_size(self, w: u32, h: u32) -> (u32, u32) {
-		match self {
-			Self::_90 | Self::_270 | Self::Flipped90 | Self::Flipped270 => (h, w),
-			_ => (w, h),
-		}
+		if self.swaps_axes() { (h, w) } else { (w, h) }
+	}
+
+	pub(crate) fn swaps_axes(self) -> bool {
+		matches!(
+			self,
+			Self::_90 | Self::_270 | Self::Flipped90 | Self::Flipped270
+		)
 	}
 
 	pub(crate) fn source_pixel(self, x: u32, y: u32, w: u32, h: u32) -> (u32, u32) {

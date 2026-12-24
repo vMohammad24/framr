@@ -174,7 +174,7 @@ pub fn encode_capture(
 				rows.read_row(y, &mut row)?;
 				stream.write_all(&row)?;
 				if y % 32 == 31 {
-					rows.release_resident_pages();
+					rows.release_progress_pages();
 				}
 			}
 			rows.release_resident_pages();

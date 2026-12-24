@@ -21,20 +21,20 @@ use vaapi::VaapiFrames;
 
 pub(crate) enum FrameMessage {
 	Frame { frame: Frame, slot: usize },
-	Error(String),
+	Error(anyhow::Error),
 }
 
 impl FrameMessage {
 	fn into_frame(self) -> Result<(Frame, usize)> {
 		match self {
 			Self::Frame { frame, slot } => Ok((frame, slot)),
-			Self::Error(error) => Err(anyhow!(error)),
+			Self::Error(error) => Err(error),
 		}
 	}
 }
 
 struct TimestampTimeline {
-	origin: Option<Duration>,
+	origin: Option<(Duration, Instant)>,
 	last_pts: Option<i64>,
 	fps: u32,
 }
@@ -49,7 +49,9 @@ impl TimestampTimeline {
 	}
 
 	fn pts(&mut self, timestamp: Duration) -> Option<i64> {
-		let origin = *self.origin.get_or_insert(timestamp);
+		let (origin, _) = *self
+			.origin
+			.get_or_insert_with(|| (timestamp, Instant::now()));
 		let elapsed = timestamp.saturating_sub(origin).as_nanos();
 		let pts = elapsed.saturating_mul(u128::from(self.fps)) / 1_000_000_000;
 		let pts = i64::try_from(pts).unwrap_or(i64::MAX);
@@ -60,8 +62,13 @@ impl TimestampTimeline {
 		Some(pts)
 	}
 
+	fn interruption_pts(&mut self) -> Option<i64> {
+		let (origin, started) = self.origin?;
+		self.pts(origin.saturating_add(started.elapsed()))
+	}
+
 	fn next_timestamp(&self) -> Option<Duration> {
-		let origin = self.origin?;
+		let (origin, _) = self.origin?;
 		let next_pts = self.last_pts?.checked_add(1)? as u128;
 		let nanos = (next_pts * 1_000_000_000).div_ceil(u128::from(self.fps.max(1)));
 		let elapsed = Duration::new(
@@ -515,7 +522,13 @@ pub(crate) fn run_single_encoding_pipeline(
 	let _ = return_sender.send(first_slot);
 
 	while let Some(message) = writer.recv_frame(&frame_receiver)? {
-		let (frame, slot) = message.into_frame()?;
+		let (frame, slot) = match message.into_frame() {
+			Ok(frame) => frame,
+			Err(error) => {
+				eprintln!("Recording interrupted: {error:#}");
+				break;
+			}
+		};
 		let result = if let Some(pts) = timeline.pts(frame.timestamp) {
 			writer.write_frame(&frame, pts)
 		} else {
@@ -592,6 +605,7 @@ pub(crate) fn run_composite_encoding_pipeline(
 	let mut flush_at: Option<(Instant, Duration)> = None;
 	let has_audio = recording_config.audio.is_some() || recording_config.mic.is_some();
 	let mut active = frame_receivers.len();
+	let mut interrupted = false;
 	while active != 0 {
 		if let Some(writer) = &mut writer {
 			writer.write_audio()?;
@@ -613,7 +627,15 @@ pub(crate) fn run_composite_encoding_pipeline(
 					active -= 1;
 					continue;
 				};
-				let (frame, slot) = message.into_frame()?;
+				let (frame, slot) = match message.into_frame() {
+					Ok(frame) => frame,
+					Err(error) if writer.is_some() => {
+						eprintln!("Recording interrupted: {error:#}");
+						interrupted = true;
+						break;
+					}
+					Err(error) => return Err(error),
+				};
 				let timestamp = frame.timestamp;
 				if let Some((_, previous_slot)) = pending[index].replace((frame, slot)) {
 					let _ = return_senders[index].send(previous_slot);
@@ -760,6 +782,22 @@ pub(crate) fn run_composite_encoding_pipeline(
 		};
 		if let Some(pts) = pts.or_else(|| timeline.pts(timestamp)) {
 			writer.write_frame(composite, pts)?;
+		}
+	}
+
+	if interrupted
+		&& let Some(pts) = timeline.interruption_pts()
+		&& let Some(writer) = &mut writer
+	{
+		let result = if let Some(frames) = &gpu_frames {
+			writer.write_composite_frame(frames, pts)
+		} else if let Some(frame) = &composite {
+			writer.write_frame(frame, pts)
+		} else {
+			Ok(())
+		};
+		if let Err(error) = result {
+			eprintln!("Could not extend the last video frame: {error:#}");
 		}
 	}
 

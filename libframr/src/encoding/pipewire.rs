@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use pipewire as pw;
 use pw::properties::properties;
 use pw::spa;
@@ -266,14 +266,24 @@ pub(crate) fn run_pipewire_encoding_pipeline(
 			started: Instant::now(),
 			timestamps: TimestampClock::Uninitialized,
 		})
-		.state_changed(move |_, _, _, state| {
-			if let pw::stream::StreamState::Error(error) = state {
-				if let Ok(mut stored) = error_for_callback.lock() {
-					*stored = Some(error);
+		.state_changed(move |_, _, previous, state| {
+			let error = match state {
+				pw::stream::StreamState::Error(error) => error,
+				pw::stream::StreamState::Unconnected
+					if matches!(
+						previous,
+						pw::stream::StreamState::Streaming | pw::stream::StreamState::Paused
+					) =>
+				{
+					"PipeWire video source disconnected".to_owned()
 				}
-				if let Some(mainloop) = loop_for_state.upgrade() {
-					mainloop.quit();
-				}
+				_ => return,
+			};
+			if let Ok(mut stored) = error_for_callback.lock() {
+				*stored = Some(error);
+			}
+			if let Some(mainloop) = loop_for_state.upgrade() {
+				mainloop.quit();
 			}
 		})
 		.remove_buffer(move |_, _, buffer| {
@@ -466,7 +476,10 @@ pub(crate) fn run_pipewire_encoding_pipeline(
 	drop(core);
 	drop(context);
 	if let Some(error) = stream_error.lock().ok().and_then(|mut error| error.take()) {
-		return Err(anyhow!("PipeWire stream failed: {error}"));
+		if encoder_result.is_err() {
+			return encoder_result.context(format!("PipeWire stream failed: {error}"));
+		}
+		eprintln!("Recording interrupted: {error}");
 	}
 	encoder_result
 }
