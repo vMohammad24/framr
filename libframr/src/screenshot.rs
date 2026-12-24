@@ -107,9 +107,30 @@ impl ScreenshotRows {
 		if y >= self.height || row.len() != self.width as usize * 4 {
 			return Err(anyhow!("invalid screenshot row"));
 		}
-		row.fill(0);
+		self.read_rows(y, row)
+	}
+
+	/// Reads consecutive full-width RGBA rows beginning at `y`.
+	pub fn read_rows(&self, y: u32, rows: &mut [u8]) -> Result<()> {
+		let row_size = self.width as usize * 4;
+		if row_size == 0 || !rows.len().is_multiple_of(row_size) || y > self.height {
+			return Err(anyhow!("invalid screenshot rows"));
+		}
+		let count = rows.len() / row_size;
+		if count > (self.height - y) as usize {
+			return Err(anyhow!("invalid screenshot row range"));
+		}
+		if !matches!(&self.layers[..], [layer] if layer.x == 0 && layer.y == 0
+			&& layer.width == self.width && layer.height == self.height)
+		{
+			rows.fill(0);
+		}
+		let end = y + count as u32;
 		for layer in &self.layers {
-			if !(layer.y..layer.y + layer.height).contains(&y) {
+			let top = y.max(layer.y);
+			let bottom = end.min(layer.y + layer.height);
+			let width_to_copy = layer.width.min(self.width.saturating_sub(layer.x));
+			if top >= bottom || width_to_copy == 0 {
 				continue;
 			}
 			let frame = &layer.frame;
@@ -121,29 +142,58 @@ impl ScreenshotRows {
 			if width * 4 > stride || stride * height > bytes.len() {
 				return Err(anyhow!("invalid screenshot buffer layout"));
 			}
-			let y = y - layer.y;
-			let width_to_copy = layer.width.min(self.width.saturating_sub(layer.x));
-			if width_to_copy == 0 {
-				continue;
-			}
-			let dest = &mut row[layer.x as usize * 4..(layer.x + width_to_copy) as usize * 4];
-			if frame.transform == Transform::Normal {
-				let start = y as usize * stride;
-				let end = start + dest.len();
-				dest.copy_from_slice(&bytes[start..end]);
+			let dest = &mut rows[(top - y) as usize * row_size..(bottom - y) as usize * row_size];
+			let left = layer.x as usize * 4;
+			let right = (layer.x + width_to_copy) as usize * 4;
+			let first = top - layer.y;
+			let last = bottom - layer.y - 1;
+			let w = width as u32 - 1;
+			let h = height as u32 - 1;
+			if frame.transform.swaps_axes() {
+				// Read a contiguous run of source pixels for each column of the output strip.
+				for x in 0..width_to_copy {
+					let (start, sy) = frame.transform.source_pixel(x, first, w, h);
+					let (stop, _) = frame.transform.source_pixel(x, last, w, h);
+					let offset = sy as usize * stride + start.min(stop) as usize * 4;
+					let pixels = bytes[offset..offset + (bottom - top) as usize * 4]
+						.as_chunks::<4>()
+						.0;
+					let column = left + x as usize * 4;
+					let dest_rows = dest.chunks_exact_mut(row_size);
+					if start <= stop {
+						for (row, pixel) in dest_rows.zip(pixels) {
+							row[column..column + 4].copy_from_slice(pixel);
+						}
+					} else {
+						for (row, pixel) in dest_rows.zip(pixels.iter().rev()) {
+							row[column..column + 4].copy_from_slice(pixel);
+						}
+					}
+				}
 			} else {
-				for (x, pixel) in dest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-					let (sx, sy) = frame.transform.source_pixel(
-						x as u32,
-						y,
-						width as u32 - 1,
-						height as u32 - 1,
-					);
-					let start = sy as usize * stride + sx as usize * 4;
-					pixel.copy_from_slice(&bytes[start..start + 4]);
+				let (stop, _) = frame.transform.source_pixel(width_to_copy - 1, first, w, h);
+				for (y, row) in (first..=last).zip(dest.chunks_exact_mut(row_size)) {
+					let (start, sy) = frame.transform.source_pixel(0, y, w, h);
+					let offset = sy as usize * stride + start.min(stop) as usize * 4;
+					let pixels = &bytes[offset..offset + right - left];
+					let row = &mut row[left..right];
+					if start <= stop {
+						row.copy_from_slice(pixels);
+					} else {
+						for (dest, src) in row
+							.as_chunks_mut::<4>()
+							.0
+							.iter_mut()
+							.zip(pixels.as_chunks::<4>().0.iter().rev())
+						{
+							*dest = *src;
+						}
+					}
 				}
 			}
-			convert_to_rgba(dest, frame.format.format);
+			for row in dest.chunks_exact_mut(row_size) {
+				convert_to_rgba(&mut row[left..right], frame.format.format);
+			}
 		}
 		Ok(())
 	}
@@ -154,6 +204,39 @@ impl ScreenshotRows {
 
 	pub fn release_progress_pages(&self) {
 		self.release_pages(false);
+	}
+
+	/// Releases source pages for a strip that has already been read from a non-transposed image.
+	pub fn release_rows(&self, y: u32, count: u32) {
+		for layer in &self.layers {
+			let top = y.max(layer.y);
+			let bottom = y.saturating_add(count).min(layer.y + layer.height);
+			let frame = &layer.frame;
+			if top >= bottom || frame.transform.swaps_axes() {
+				continue;
+			}
+			if let FrameData::SharedMemory(mapping) = &frame.data {
+				let height = frame.format.height as u32;
+				let (_, first) = frame
+					.transform
+					.source_pixel(0, top - layer.y, 0, height - 1);
+				let (_, last) =
+					frame
+						.transform
+						.source_pixel(0, bottom - layer.y - 1, 0, height - 1);
+				let stride = frame.format.stride as usize;
+				let offset = first.min(last) as usize * stride;
+				let len = (bottom - top) as usize * stride;
+				// The mapping is shared. Later reads still see the capture if a page overlaps a strip boundary.
+				unsafe {
+					let _ = mapping.unchecked_advise_range(
+						memmap2::UncheckedAdvice::DontNeed,
+						offset,
+						len,
+					);
+				}
+			}
+		}
 	}
 
 	fn release_pages(&self, include_rotated: bool) {

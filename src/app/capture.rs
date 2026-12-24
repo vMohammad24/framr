@@ -165,17 +165,18 @@ pub fn encode_capture(
 			let (width, height) = rows.dimensions();
 			let mut encoder = png::Encoder::new(writer, width, height);
 			encoder.set_color(png::ColorType::Rgba);
-			encoder.set_compression(png::Compression::Fast);
-			encoder.set_filter(png::Filter::Adaptive);
+			encoder.set_compression(png::Compression::Fastest);
 			let mut encoder = encoder.write_header()?;
-			let mut stream = encoder.stream_writer()?;
-			let mut row = vec![0; width as usize * 4];
-			for y in 0..height {
-				rows.read_row(y, &mut row)?;
-				stream.write_all(&row)?;
-				if y % 32 == 31 {
-					rows.release_progress_pages();
-				}
+			let mut stream = encoder.stream_writer_with_size(64 * 1024)?;
+			const STRIP_ROWS: u32 = 32;
+			let row_size = width as usize * 4;
+			let mut strip = vec![0; row_size * height.min(STRIP_ROWS) as usize];
+			for y in (0..height).step_by(STRIP_ROWS as usize) {
+				let count = (height - y).min(STRIP_ROWS);
+				let len = row_size * count as usize;
+				rows.read_rows(y, &mut strip[..len])?;
+				rows.release_rows(y, count);
+				stream.write_all(&strip[..len])?;
 			}
 			rows.release_resident_pages();
 			stream.finish()?;
