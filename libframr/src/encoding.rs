@@ -36,15 +36,15 @@ impl FrameMessage {
 struct TimestampTimeline {
 	origin: Option<(Duration, Instant)>,
 	last_pts: Option<i64>,
-	fps: u32,
+	ticks_per_second: u32,
 }
 
 impl TimestampTimeline {
-	fn new(fps: u32) -> Self {
+	fn new(ticks_per_second: u32) -> Self {
 		Self {
 			origin: None,
 			last_pts: None,
-			fps,
+			ticks_per_second,
 		}
 	}
 
@@ -53,7 +53,7 @@ impl TimestampTimeline {
 			.origin
 			.get_or_insert_with(|| (timestamp, Instant::now()));
 		let elapsed = timestamp.saturating_sub(origin).as_nanos();
-		let pts = elapsed.saturating_mul(u128::from(self.fps)) / 1_000_000_000;
+		let pts = elapsed.saturating_mul(u128::from(self.ticks_per_second)) / 1_000_000_000;
 		let pts = i64::try_from(pts).unwrap_or(i64::MAX);
 		if self.last_pts.is_some_and(|last| pts <= last) {
 			return None;
@@ -70,7 +70,7 @@ impl TimestampTimeline {
 	fn next_timestamp(&self) -> Option<Duration> {
 		let (origin, _) = self.origin?;
 		let next_pts = self.last_pts?.checked_add(1)? as u128;
-		let nanos = (next_pts * 1_000_000_000).div_ceil(u128::from(self.fps.max(1)));
+		let nanos = (next_pts * 1_000_000_000).div_ceil(u128::from(self.ticks_per_second.max(1)));
 		let elapsed = Duration::new(
 			(nanos / 1_000_000_000) as u64,
 			(nanos % 1_000_000_000) as u32,
@@ -108,13 +108,19 @@ struct VideoWriter {
 
 impl VideoWriter {
 	fn new(path: &Path, first_frame: &Frame, config: &RecordingConfig) -> Result<Self> {
-		Self::new_with_input(path, VideoInput::Capture(first_frame), config)
+		Self::new_with_input(
+			path,
+			VideoInput::Capture(first_frame),
+			config,
+			Rational(1, config.fps as i32),
+		)
 	}
 
 	fn new_with_input(
 		path: &Path,
 		input: VideoInput<'_>,
 		config: &RecordingConfig,
+		time_base: Rational,
 	) -> Result<Self> {
 		if config.fps == 0 {
 			return Err(anyhow!("recording FPS must be greater than zero"));
@@ -131,34 +137,16 @@ impl VideoWriter {
 				captures.push((audio::Capture::new(target, monitor)?, monitor));
 			}
 		}
+		let open = |backend| Self::new_with_backend(path, input, config, backend, time_base);
 		let mut writer = match config.backend {
-			EncoderBackend::Software => {
-				Self::new_with_backend(path, input, config, EncoderBackend::Software)
-			}
-			EncoderBackend::Vaapi => {
-				Self::new_with_backend(path, input, config, EncoderBackend::Vaapi)
-			}
-			EncoderBackend::Nvenc => {
-				Self::new_with_backend(path, input, config, EncoderBackend::Nvenc)
-			}
-			EncoderBackend::Auto => {
-				Self::new_with_backend(path, input, config, EncoderBackend::Vaapi).or_else(|_| {
-					if config.encoder == VideoEncoder::VP9 {
-						Self::new_with_backend(path, input, config, EncoderBackend::Software)
-					} else {
-						Self::new_with_backend(path, input, config, EncoderBackend::Nvenc).or_else(
-							|_| {
-								Self::new_with_backend(
-									path,
-									input,
-									config,
-									EncoderBackend::Software,
-								)
-							},
-						)
-					}
-				})
-			}
+			EncoderBackend::Auto => open(EncoderBackend::Vaapi).or_else(|_| {
+				if config.encoder == VideoEncoder::VP9 {
+					open(EncoderBackend::Software)
+				} else {
+					open(EncoderBackend::Nvenc).or_else(|_| open(EncoderBackend::Software))
+				}
+			}),
+			backend => open(backend),
 		}?;
 		for (capture, monitor) in captures {
 			writer.audio.push(audio::Track::new(
@@ -183,6 +171,7 @@ impl VideoWriter {
 		input: VideoInput<'_>,
 		config: &RecordingConfig,
 		backend: EncoderBackend,
+		encoder_time_base: Rational,
 	) -> Result<Self> {
 		let use_vaapi = backend == EncoderBackend::Vaapi;
 		let (visible_width, visible_height) = match input {
@@ -243,7 +232,6 @@ impl VideoWriter {
 			.format()
 			.flags()
 			.contains(ffmpeg::format::Flags::GLOBAL_HEADER);
-		let encoder_time_base = Rational(1, config.fps as i32);
 		let mut encoder = codec::context::Context::new_with_codec(codec)
 			.encoder()
 			.video()?;
@@ -514,8 +502,16 @@ pub(crate) fn run_single_encoding_pipeline(
 		.recv()
 		.map_err(|_| anyhow!("capture ended before the first frame"))?
 		.into_frame()?;
-	let mut writer = VideoWriter::new(&output_path, &first, &recording_config)?;
-	let mut timeline = TimestampTimeline::new(recording_config.fps);
+	// Wayland already paces requests. Keep sub-frame timestamp precision so jitter
+	// cannot put two different captures in the same encoder tick.
+	const TICKS_PER_SECOND: u32 = 90_000;
+	let mut writer = VideoWriter::new_with_input(
+		&output_path,
+		VideoInput::Capture(&first),
+		&recording_config,
+		Rational(1, TICKS_PER_SECOND as i32),
+	)?;
+	let mut timeline = TimestampTimeline::new(TICKS_PER_SECOND);
 	if let Some(pts) = timeline.pts(first.timestamp) {
 		writer.write_frame(&first, pts)?;
 	}
@@ -692,6 +688,7 @@ pub(crate) fn run_composite_encoding_pipeline(
 							direct,
 						},
 						&config,
+						Rational(1, config.fps as i32),
 					)
 					.context("open VAAPI composite encoder")?;
 					encoder

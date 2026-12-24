@@ -5,6 +5,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
+use ffmpeg::Rational;
 use ffmpeg::filter;
 use ffmpeg::format::Pixel;
 use ffmpeg::util::frame::video::Video;
@@ -61,6 +62,7 @@ impl VaapiFrames {
 			visible_width,
 			visible_height,
 			fps,
+			encoder.time_base(),
 		)?;
 		Ok(result)
 	}
@@ -152,7 +154,13 @@ impl VaapiFrames {
 					"video_size={source_width}x{source_height}:pix_fmt={format_name}:time_base=1/{fps}:pixel_aspect=1/1"
 				),
 			)?;
-			source.set_parameters(&mut input, source_width, source_height, fps)?;
+			source.set_parameters(
+				&mut input,
+				source_width,
+				source_height,
+				fps,
+				Rational(1, fps as i32),
+			)?;
 			let mut converted =
 				result.hardware_filter("scale_vaapi", &format!("format{index}"), "format=nv12")?;
 			input.link(0, &mut converted, 0);
@@ -295,6 +303,7 @@ impl VaapiFrames {
 		visible_width: u32,
 		visible_height: u32,
 		fps: u32,
+		time_base: Rational,
 	) -> Result<()> {
 		let input_filter =
 			filter::find("buffer").ok_or_else(|| anyhow!("FFmpeg buffer filter is unavailable"))?;
@@ -313,8 +322,7 @@ impl VaapiFrames {
 			.ok_or_else(|| anyhow!("unsupported VAAPI output pixel format"))?
 			.name();
 		let input_args = format!(
-			"video_size={source_width}x{source_height}:pix_fmt={}:time_base=1/{fps}:pixel_aspect=1/1",
-			source_name
+			"video_size={source_width}x{source_height}:pix_fmt={source_name}:time_base={time_base}:pixel_aspect=1/1"
 		);
 		let scale_args = format!(
 			"w={visible_width}:h={visible_height}:format={}",
@@ -324,7 +332,7 @@ impl VaapiFrames {
 		let mut scale = self.add_hardware_filter(&scale_filter, "scale", &scale_args)?;
 		let mut output = self.graph.add(&output_filter, "out", "")?;
 		if let Some(source) = self.sources.first() {
-			source.set_parameters(&mut input, source_width, source_height, fps)?;
+			source.set_parameters(&mut input, source_width, source_height, fps, time_base)?;
 			input.link(0, &mut scale, 0);
 		} else {
 			let mut upload = self.add_hardware_filter(&upload_filter, "upload", "")?;
@@ -499,6 +507,7 @@ impl DmaBufSource {
 		width: u32,
 		height: u32,
 		fps: u32,
+		time_base: Rational,
 	) -> Result<()> {
 		let parameters = unsafe { ffmpeg::ffi::av_buffersrc_parameters_alloc() };
 		if parameters.is_null() {
@@ -507,10 +516,7 @@ impl DmaBufSource {
 		unsafe {
 			(*parameters).format = ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_VAAPI as i32;
 			(*parameters).color_range = ffmpeg::ffi::AVColorRange::AVCOL_RANGE_JPEG;
-			(*parameters).time_base = ffmpeg::ffi::AVRational {
-				num: 1,
-				den: fps as i32,
-			};
+			(*parameters).time_base = time_base.into();
 			(*parameters).width = width as i32;
 			(*parameters).height = height as i32;
 			(*parameters).sample_aspect_ratio = ffmpeg::ffi::AVRational { num: 1, den: 1 };
