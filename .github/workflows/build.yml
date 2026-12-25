@@ -93,7 +93,7 @@ jobs:
     steps:
       - name: Install System Dependencies
         run: |
-          dnf install -y gcc gcc-c++ make pkgconf-pkg-config clang-devel git curl-minimal tar gzip findutils rpm-build redhat-rpm-config wayland-devel libxkbcommon-devel cairo-devel pango-devel dbus-devel libXcursor-devel alsa-lib-devel ffmpeg-free-devel pipewire-devel mesa-libgbm-devel libdrm-devel libva-devel
+          dnf install -y gcc gcc-c++ make pkgconf-pkg-config clang-devel git curl-minimal tar gzip findutils rpm-build redhat-rpm-config wayland-devel libxkbcommon-devel cairo-devel cairo-gobject-devel pango-devel dbus-devel libXcursor-devel alsa-lib-devel ffmpeg-free-devel pipewire-devel mesa-libgbm-devel libdrm-devel libva-devel
 
       - name: Checkout code
         uses: actions/checkout@v6
