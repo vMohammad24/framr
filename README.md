@@ -154,9 +154,9 @@ cargo build --release --no-default-features --features annotations
 
 ### Pre-built binary
 
-Linux x86_64 binaries, `.deb` and `.rpm` packages on the [Releases](https://github.com/vMohammad24/framr/releases) page.
+Linux x86_64 binaries (built for Arch Linux), Debian 13 (`.deb`) and Fedora 44 (`.rpm`) packages on the [Releases](https://github.com/vMohammad24/framr/releases) page. The distro packages are dynamically linked against their target distribution's FFmpeg and system libraries; other distributions may require a source build.
 
-The release packages enable all features and use packed relocations, which require glibc 2.36 or newer. A regular Cargo build leaves relocation packing to the toolchain defaults.
+The release packages enable all features and use packed relocations, which require glibc 2.36 or newer. The actual glibc and FFmpeg requirements depend on the target distribution. A regular Cargo build leaves relocation packing to the toolchain defaults.
 
 ### Dependencies
 

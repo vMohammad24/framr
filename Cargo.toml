@@ -70,7 +70,7 @@ installers = ["shell"]
 
 [package.metadata.deb]
 extended-description = "FramR captures screenshots and screen recordings on Wayland (wlroots compositors and KDE Plasma), with built-in annotation tools and uploads to any ShareX- or iShare-compatible host."
-depends = "libwayland-client0, libxkbcommon0, libcairo2, libpango-1.0-0, libpangocairo-1.0-0, libdbus-1-3, libxcursor1, libasound2, ffmpeg, libpipewire-0.3-0, libgbm1, libdrm2, libva2, libc6 (>= 2.36)"
+depends = "$auto, libwayland-client0, libxcursor1, libdrm2, ffmpeg"
 assets = [
 	["target/release/framr", "usr/bin/", "755"],
 	["assets/framr-handler.desktop", "usr/share/applications/", "644"],
@@ -82,7 +82,7 @@ assets = [
 ]
 
 [package.metadata.generate-rpm]
-auto-req = "no"
+auto-req = "auto"
 assets = [
 	{ source = "target/release/framr", dest = "/usr/bin/framr", mode = "755" },
 	{ source = "assets/framr-handler.desktop", dest = "/usr/share/applications/framr-handler.desktop", mode = "644" },
@@ -95,7 +95,9 @@ assets = [
 
 
 [package.metadata.generate-rpm.requires]
-glibc = ">= 2.36"
+"libwayland-client.so.0()(64bit)" = "*"
+"libXcursor.so.1()(64bit)" = "*"
+"libdrm.so.2()(64bit)" = "*"
 
 [profile.release]
 opt-level = 3

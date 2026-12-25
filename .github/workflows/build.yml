@@ -3,9 +3,11 @@ name: Build
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch:
 
 jobs:
   build:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     container:
       image: archlinux:base-devel
@@ -38,19 +40,19 @@ jobs:
           name: framr-arch-binary
           path: framr-${{ github.ref_name }}-x86_64-linux.tar.gz
 
-  package:
+  package-deb:
     runs-on: ubuntu-latest
     container:
-      image: debian:sid
+      image: debian:13
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-
       - name: Install System Dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential pkg-config curl ca-certificates git libclang-dev libwayland-dev libxkbcommon-dev libcairo2-dev libpango1.0-dev libdbus-1-dev libxcursor-dev libasound2-dev libavcodec-dev libavfilter-dev libavformat-dev libavutil-dev libswscale-dev libpipewire-0.3-dev libgbm-dev libdrm-dev libva-dev
+          apt-get install -y --no-install-recommends build-essential pkg-config curl ca-certificates git dpkg-dev libclang-dev libwayland-dev libxkbcommon-dev libcairo2-dev libpango1.0-dev libdbus-1-dev libxcursor-dev libasound2-dev libavcodec-dev libavfilter-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libpipewire-0.3-dev libgbm-dev libdrm-dev libva-dev
+
+      - name: Checkout code
+        uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -58,7 +60,7 @@ jobs:
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: "debian"
+          key: "debian-13"
 
       - name: Build Framr
         run: cargo rustc --release --locked --all-features --bin framr -- -C link-arg=-Wl,-z,pack-relative-relocs
@@ -71,17 +73,103 @@ jobs:
           target/release/framr completions fish > target/completions/framr.fish
           target/release/framr man target/man
 
-      - name: Package deb and rpm
+      - name: Package DEB
         run: |
-          cargo install cargo-deb cargo-generate-rpm --locked
+          cargo install cargo-deb --locked
           cargo deb --no-build --no-strip
-          cargo generate-rpm
-          mv target/debian/*.deb target/generate-rpm/*.rpm .
 
-      - name: Upload Package Artifact
+      - name: Upload DEB
         uses: actions/upload-artifact@v7
         with:
-          name: framr-packages
-          path: |
-            *.deb
-            *.rpm
+          name: framr-deb
+          path: target/debian/*.deb
+          if-no-files-found: error
+
+  package-rpm:
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:44
+
+    steps:
+      - name: Install System Dependencies
+        run: |
+          dnf install -y gcc gcc-c++ make pkgconf-pkg-config clang-devel git curl-minimal tar gzip findutils rpm-build redhat-rpm-config wayland-devel libxkbcommon-devel cairo-devel pango-devel dbus-devel libXcursor-devel alsa-lib-devel ffmpeg-free-devel pipewire-devel mesa-libgbm-devel libdrm-devel libva-devel
+
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: "fedora-44"
+
+      - name: Build Framr
+        run: cargo rustc --release --locked --all-features --bin framr -- -C link-arg=-Wl,-z,pack-relative-relocs
+
+      - name: Generate shell completions and man pages
+        run: |
+          mkdir -p target/completions
+          target/release/framr completions bash > target/completions/framr.bash
+          target/release/framr completions zsh > target/completions/_framr
+          target/release/framr completions fish > target/completions/framr.fish
+          target/release/framr man target/man
+
+      - name: Package RPM
+        run: |
+          cargo install cargo-generate-rpm --locked
+          cargo generate-rpm --auto-req find-requires
+
+      - name: Upload RPM
+        uses: actions/upload-artifact@v7
+        with:
+          name: framr-rpm
+          path: target/generate-rpm/*.rpm
+          if-no-files-found: error
+
+  smoke-deb:
+    runs-on: ubuntu-latest
+    needs: package-deb
+    container:
+      image: debian:13
+
+    steps:
+      - name: Download DEB
+        uses: actions/download-artifact@v8
+        with:
+          name: framr-deb
+
+      - name: Verify dependencies and install
+        run: |
+          set -eu
+          dpkg-deb -f ./*.deb Depends | tee /tmp/framr-depends
+          grep -q 'libavcodec61' /tmp/framr-depends
+          grep -q 'libc6' /tmp/framr-depends
+          apt-get update
+          apt-get install -y --no-install-recommends ./*.deb
+          framr --version
+          framr --help
+
+  smoke-rpm:
+    runs-on: ubuntu-latest
+    needs: package-rpm
+    container:
+      image: fedora:44
+
+    steps:
+      - name: Download RPM
+        uses: actions/download-artifact@v8
+        with:
+          name: framr-rpm
+
+      - name: Verify dependencies and install
+        run: |
+          set -eu
+          rpm -qp --requires ./*.rpm | tee /tmp/framr-requires
+          grep -Fq 'libavcodec.so.' /tmp/framr-requires
+          grep -Fq 'GLIBC_' /tmp/framr-requires
+          dnf install -y ./*.rpm
+          framr --version
+          framr --help

@@ -12,6 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     if: >
       github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
       startsWith(github.event.workflow_run.head_branch, 'v')
     permissions:
       contents: write
@@ -23,10 +24,17 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download Package Artifact
+      - name: Download DEB Artifact
         uses: actions/download-artifact@v8
         with:
-          name: framr-packages
+          name: framr-deb
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download RPM Artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: framr-rpm
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
